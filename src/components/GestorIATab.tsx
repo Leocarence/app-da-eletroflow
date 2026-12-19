@@ -54,7 +54,11 @@ import {
   MoveHorizontal,
   StopCircle
 } from 'lucide-react';
-import { SkywalkerLiveOverlay, LiveTurnPayload } from './SkywalkerLiveOverlay';
+import {
+  SkywalkerLiveOverlay,
+  LiveTurnPayload,
+  unlockSkywalkerLiveAudio,
+} from './SkywalkerLiveOverlay';
 import { PwaInstallBanner } from './PwaInstallBanner';
 
 export interface GestorIATabProps {
@@ -201,6 +205,11 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     return true;
   });
   const [isLiveOpen, setIsLiveOpen] = useState(false);
+  const handleOpenLiveVoice = () => {
+    // Synchronously unlock iOS Safari AudioContext inside the user tap gesture
+    unlockSkywalkerLiveAudio();
+    setIsLiveOpen(true);
+  };
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const [attachments, setAttachments] = useState<AttachedFileItem[]>([]);
@@ -1701,7 +1710,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
 
           <button
             type="button"
-            onClick={() => setIsLiveOpen(true)}
+            onClick={handleOpenLiveVoice}
             title="Iniciar Conversa ao Vivo por Voz (estilo Gemini Live)"
             className="px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-emerald-600 via-cyan-600 to-blue-600 hover:from-emerald-500 hover:via-cyan-500 hover:to-blue-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-md shadow-cyan-500/20 cursor-pointer transition-all active:scale-95"
           >
@@ -2183,7 +2192,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
 
           <button
             type="button"
-            onClick={() => setIsLiveOpen(true)}
+            onClick={handleOpenLiveVoice}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-500/40 text-emerald-200 text-[11px] font-semibold cursor-pointer transition-colors"
             title="Conversar por voz ao vivo em tempo real com o Skywalker"
           >

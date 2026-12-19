@@ -1684,7 +1684,12 @@ export function attachSkywalkerLiveWebSocket(
   httpServer: http.Server,
   getServerCache: () => any
 ) {
-  const wss = new WebSocketServer({ noServer: true });
+  // Disable perMessageDeflate to prevent iOS Safari / WebKit 1006 frame drops behind Cloud Run proxies
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    maxPayload: 20 * 1024 * 1024,
+  });
 
   httpServer.on("upgrade", (request, socket, head) => {
     const pathname = (request.url || "").split("?")[0];
@@ -1697,6 +1702,9 @@ export function attachSkywalkerLiveWebSocket(
 
   wss.on("connection", (clientWs: WebSocket) => {
     let liveSession: any = null;
+    let isSessionReady = false;
+    let isClientClosed = false;
+    let readyFallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let sessionAppData: AppDataSnapshot = mergeAppData(undefined, getServerCache());
     const pendingConfirmations = new Map<
       string,
@@ -1704,32 +1712,59 @@ export function attachSkywalkerLiveWebSocket(
     >();
 
     const sendClient = (payload: Record<string, any>) => {
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(JSON.stringify(payload));
+      if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.send(JSON.stringify(payload));
+        } catch {}
       }
     };
 
-    // Heartbeat keepalive for mobile lock-screen network stability
+    const markReady = () => {
+      if (isSessionReady || isClientClosed) return;
+      isSessionReady = true;
+      if (readyFallbackTimer) {
+        clearTimeout(readyFallbackTimer);
+        readyFallbackTimer = null;
+      }
+      sendClient({ type: "ready" });
+    };
+
+    // Dual heartbeat (RFC 6455 protocol ping + JSON ping) for iOS & Cloud Run proxy keepalive
     const pingTimer = setInterval(() => {
-      if (clientWs.readyState === WebSocket.OPEN) {
+      if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.ping();
+        } catch {}
         sendClient({ type: "ping", ts: Date.now() });
       }
     }, 15000);
 
-    const closeSession = () => {
-      clearInterval(pingTimer);
+    const closeLiveSessionOnly = () => {
+      isSessionReady = false;
+      if (readyFallbackTimer) {
+        clearTimeout(readyFallbackTimer);
+        readyFallbackTimer = null;
+      }
       if (liveSession) {
-        try {
-          liveSession.close();
-        } catch {}
+        const s = liveSession;
         liveSession = null;
+        try {
+          s.close();
+        } catch {}
       }
     };
 
-    clientWs.on("close", closeSession);
-    clientWs.on("error", closeSession);
+    const closeAll = () => {
+      isClientClosed = true;
+      clearInterval(pingTimer);
+      closeLiveSessionOnly();
+    };
+
+    clientWs.on("close", closeAll);
+    clientWs.on("error", closeAll);
 
     clientWs.on("message", async (rawData) => {
+      if (isClientClosed) return;
       let msg: any;
       try {
         msg = JSON.parse(rawData.toString());
@@ -1743,10 +1778,13 @@ export function attachSkywalkerLiveWebSocket(
       }
 
       if (msg.type === "init") {
+        closeLiveSessionOnly();
+
         const liveAi = getLiveAiClient();
         if (!liveAi) {
           sendClient({
             type: "error",
+            fatal: true,
             message:
               "GEMINI_API_KEY não configurada no servidor para iniciar o Skywalker ao Vivo.",
           });
@@ -1758,10 +1796,11 @@ export function attachSkywalkerLiveWebSocket(
           const executiveJson = buildExecutiveContext(sessionAppData);
           const recentTranscript =
             typeof msg.recentContext === "string" && msg.recentContext.trim()
-              ? `\nCONTEXTO RECENTE DA CONVERSA ANTERIOR (RECONEXÃO):\n${msg.recentContext.slice(0, 2000)}`
+              ? `\nCONTEXTO RECENTE DA CONVERSA ANTERIOR (RECONEXÃO):\n${msg.recentContext.slice(0, 1500)}`
               : "";
 
-          const voiceName = typeof msg.voiceName === "string" && msg.voiceName ? msg.voiceName : "Charon";
+          const voiceName =
+            typeof msg.voiceName === "string" && msg.voiceName ? msg.voiceName : "Charon";
 
           const systemInstruction = `Você é o Skywalker, o Gestor Executivo de IA da Eletroflow, falando EM TEMPO REAL por voz em Português do Brasil.
 ESTILO DE CONVERSA AO VIVO:
@@ -1775,7 +1814,7 @@ ESTILO DE CONVERSA AO VIVO:
 RETRATO EXECUTIVO ATUAL DO ELETROFLOW:
 ${executiveJson}${recentTranscript}`;
 
-          liveSession = await liveAi.live.connect({
+          const connectedSession = await liveAi.live.connect({
             model: "gemini-4-live",
             config: {
               responseModalities: [Modality.AUDIO],
@@ -1794,9 +1833,19 @@ ${executiveJson}${recentTranscript}`;
             },
             callbacks: {
               onopen: () => {
-                sendClient({ type: "ready" });
+                // Wait briefly for setupComplete; fallback to ready after 800ms if SDK suppresses setupComplete
+                if (readyFallbackTimer) clearTimeout(readyFallbackTimer);
+                readyFallbackTimer = setTimeout(() => {
+                  markReady();
+                }, 800);
               },
               onmessage: async (message: LiveServerMessage) => {
+                if (isClientClosed) return;
+
+                if ((message as any).setupComplete) {
+                  markReady();
+                }
+
                 const sc: any = message.serverContent;
 
                 if (sc?.inputTranscription?.text) {
@@ -1990,6 +2039,7 @@ ${executiveJson}${recentTranscript}`;
               },
               onerror: (e: any) => {
                 console.error("[Skywalker Live Session Error]:", e);
+                isSessionReady = false;
                 sendClient({
                   type: "error",
                   message:
@@ -1997,13 +2047,38 @@ ${executiveJson}${recentTranscript}`;
                     "Erro na conexão de voz ao vivo com o Gemini Live.",
                 });
               },
-              onclose: () => {
-                sendClient({ type: "session_closed" });
+              onclose: (ev: any) => {
+                isSessionReady = false;
+                if (liveSession === connectedSession) {
+                  liveSession = null;
+                }
+                const code = ev?.code;
+                const reason = ev?.reason || "";
+                if (code && code !== 1000) {
+                  console.warn(`[Skywalker Live Upstream Closed] code=${code} reason=${reason}`);
+                }
+                if (!isClientClosed) {
+                  sendClient({
+                    type: "session_closed",
+                    code: code || 1000,
+                    reason,
+                  });
+                }
               },
             },
           });
+
+          if (isClientClosed) {
+            try {
+              connectedSession.close();
+            } catch {}
+            return;
+          }
+
+          liveSession = connectedSession;
         } catch (initErr: any) {
           console.error("[Skywalker Live Init Error]:", initErr);
+          isSessionReady = false;
           sendClient({
             type: "error",
             message:
@@ -2014,7 +2089,7 @@ ${executiveJson}${recentTranscript}`;
         return;
       }
 
-      if (msg.type === "audio" && msg.data && liveSession) {
+      if (msg.type === "audio" && msg.data && liveSession && isSessionReady) {
         try {
           liveSession.sendRealtimeInput({
             audio: {
@@ -2026,7 +2101,7 @@ ${executiveJson}${recentTranscript}`;
         return;
       }
 
-      if (msg.type === "text" && msg.text && liveSession) {
+      if (msg.type === "text" && msg.text && liveSession && isSessionReady) {
         try {
           liveSession.sendRealtimeInput({ text: String(msg.text) });
         } catch {}
@@ -2048,9 +2123,11 @@ ${executiveJson}${recentTranscript}`;
             summary: pending.summary,
           });
           try {
-            liveSession?.sendRealtimeInput({
-              text: `[Sistema]: O usuário confirmou pelo botão na tela a ação "${pending.summary}". Ela já foi executada com sucesso. Informe brevemente em voz alta que foi concluída.`,
-            });
+            if (liveSession && isSessionReady) {
+              liveSession.sendRealtimeInput({
+                text: `[Sistema]: O usuário confirmou pelo botão na tela a ação "${pending.summary}". Ela já foi executada com sucesso. Informe brevemente em voz alta que foi concluída.`,
+              });
+            }
           } catch {}
         } else {
           sendClient({
@@ -2058,9 +2135,11 @@ ${executiveJson}${recentTranscript}`;
             confirmationId: pending.id,
           });
           try {
-            liveSession?.sendRealtimeInput({
-              text: `[Sistema]: O usuário cancelou a ação "${pending.summary}". Confirme brevemente que nada foi alterado.`,
-            });
+            if (liveSession && isSessionReady) {
+              liveSession.sendRealtimeInput({
+                text: `[Sistema]: O usuário cancelou a ação "${pending.summary}". Confirme brevemente que nada foi alterado.`,
+              });
+            }
           } catch {}
         }
       }
