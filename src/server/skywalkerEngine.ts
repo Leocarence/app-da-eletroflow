@@ -1,0 +1,2069 @@
+import type http from "http";
+import type { Request, Response } from "express";
+import { WebSocketServer, WebSocket } from "ws";
+import {
+  Behavior,
+  GoogleGenAI,
+  Modality,
+  ThinkingLevel,
+  Type,
+  type FunctionDeclaration,
+  type LiveServerMessage,
+} from "@google/genai";
+import {
+  isFinancingTransaction,
+  isMaintenanceTransaction,
+  isOccasionalAcquisitionTransaction,
+} from "../utils/transactions";
+import { getRentalDiscountSummary } from "../utils/rentalDiscount";
+
+interface AppDataSnapshot {
+  vehicles?: any[];
+  rentals?: any[];
+  transactions?: any[];
+  futureExpenses?: any[];
+  interestedLeads?: any[];
+  users?: any[];
+  currentUser?: any;
+  financials?: {
+    currentCash?: number;
+    totalRevenues?: number;
+    totalExpenses?: number;
+    activeCaucaoInHand?: number;
+    financingExpenses?: number;
+    maintenanceExpenses?: number;
+    otherExpenses?: number;
+  };
+}
+
+export interface WebSourceCitation {
+  title: string;
+  url: string;
+}
+
+// Module-scope shared Gemini clients (never instantiated per request)
+let cachedApiKey = "";
+let sharedAi: GoogleGenAI | null = null;
+let sharedLiveAi: GoogleGenAI | null = null;
+
+function resolveApiKey(): string {
+  const raw =
+    process.env.GEMINI_API_KEY ||
+    process.env.API_KEY ||
+    process.env.VITE_GEMINI_API_KEY ||
+    "";
+  const key = typeof raw === "string" ? raw.trim() : "";
+  if (!key || key === "MY_GEMINI_API_KEY") return "";
+  return key;
+}
+
+export function getAiClient(): GoogleGenAI | null {
+  const apiKey = resolveApiKey();
+  if (!apiKey) return null;
+  if (!sharedAi || cachedApiKey !== apiKey) {
+    cachedApiKey = apiKey;
+    sharedAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+    sharedLiveAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+  }
+  return sharedAi;
+}
+
+export function getLiveAiClient(): GoogleGenAI | null {
+  getAiClient();
+  return sharedLiveAi;
+}
+
+function getBrasiliaDateStrServer(): string {
+  try {
+    const now = new Date();
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Sao_Paulo",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(now);
+    const y = parts.find((p) => p.type === "year")?.value || "2026";
+    const m = parts.find((p) => p.type === "month")?.value || "01";
+    const d = parts.find((p) => p.type === "day")?.value || "01";
+    return `${y}-${m}-${d}`;
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function normalizePlate(val: string): string {
+  return String(val || "")
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+}
+
+function mergeAppData(
+  clientData: AppDataSnapshot | undefined,
+  serverCache: any
+): AppDataSnapshot {
+  const base = serverCache && typeof serverCache === "object" ? serverCache : {};
+  const src = clientData && typeof clientData === "object" ? clientData : {};
+  return {
+    vehicles: Array.isArray(src.vehicles) ? src.vehicles : Array.isArray(base.vehicles) ? base.vehicles : [],
+    rentals: Array.isArray(src.rentals) ? src.rentals : Array.isArray(base.rentals) ? base.rentals : [],
+    transactions: Array.isArray(src.transactions)
+      ? src.transactions
+      : Array.isArray(base.transactions)
+      ? base.transactions
+      : [],
+    futureExpenses: Array.isArray(src.futureExpenses)
+      ? src.futureExpenses
+      : Array.isArray(base.futureExpenses)
+      ? base.futureExpenses
+      : [],
+    interestedLeads: Array.isArray(src.interestedLeads)
+      ? src.interestedLeads
+      : Array.isArray(base.interestedLeads)
+      ? base.interestedLeads
+      : [],
+    users: Array.isArray(src.users) ? src.users : Array.isArray(base.users) ? base.users : [],
+    currentUser: src.currentUser || null,
+    financials: src.financials || undefined,
+  };
+}
+
+function computeProfitability(
+  data: AppDataSnapshot,
+  startDate?: string,
+  endDate?: string
+) {
+  const allTx = (data.transactions || []).filter((t) => t && !t.isDeleted);
+  const filteredTx = allTx.filter((t) => {
+    const d = String(t.date || "");
+    if (startDate && d < startDate) return false;
+    if (endDate && d > endDate) return false;
+    return true;
+  });
+
+  const revenues = filteredTx
+    .filter((t) => t.type === "receita")
+    .reduce((sum, t) => sum + Number(t.value || 0), 0);
+
+  let financing = 0;
+  let maintenance = 0;
+  let occasionalAcquisitions = 0;
+  let otherOpExpenses = 0;
+
+  for (const t of filteredTx) {
+    if (t.type !== "despesa") continue;
+    const val = Number(t.value || 0);
+    if (isOccasionalAcquisitionTransaction(t)) {
+      occasionalAcquisitions += val;
+    } else if (isFinancingTransaction(t)) {
+      financing += val;
+    } else if (isMaintenanceTransaction(t)) {
+      maintenance += val;
+    } else {
+      otherOpExpenses += val;
+    }
+  }
+
+  const recurringWithFinancing = financing + maintenance + otherOpExpenses;
+  const recurringWithoutFinancing = maintenance + otherOpExpenses;
+  const netWithFinancing = revenues - recurringWithFinancing;
+  const netWithoutFinancing = revenues - recurringWithoutFinancing;
+
+  const marginWithFinancingPct =
+    revenues > 0 ? Number(((netWithFinancing / revenues) * 100).toFixed(2)) : 0;
+  const marginWithoutFinancingPct =
+    revenues > 0
+      ? Number(((netWithoutFinancing / revenues) * 100).toFixed(2))
+      : 0;
+
+  return {
+    receitas: Number(revenues.toFixed(2)),
+    despesasFinanciamento: Number(financing.toFixed(2)),
+    despesasManutencao: Number(maintenance.toFixed(2)),
+    outrasDespesasOperacionais: Number(otherOpExpenses.toFixed(2)),
+    saquesAquisicaoOcasionalExcluidosDaMargem: Number(
+      occasionalAcquisitions.toFixed(2)
+    ),
+    despesasTotaisBrutas: Number(
+      (recurringWithFinancing + occasionalAcquisitions).toFixed(2)
+    ),
+    lucroLiquidoComFinanciamento: Number(netWithFinancing.toFixed(2)),
+    rentabilidadeLiquidaComFinanciamentoPct: marginWithFinancingPct,
+    lucroLiquidoSemFinanciamento: Number(netWithoutFinancing.toFixed(2)),
+    rentabilidadeLiquidaSemFinanciamentoPct: marginWithoutFinancingPct,
+    qtdMovimentacoes: filteredTx.length,
+  };
+}
+
+/**
+ * Builds a compact executive snapshot (~1-2k tokens instead of 35k+ tokens)
+ * so every turn is blazing fast while preserving 100% access to full records
+ * via server-side on-demand tools.
+ */
+export function buildExecutiveContext(data: AppDataSnapshot): string {
+  const today = getBrasiliaDateStrServer();
+  const currentMonth = today.slice(0, 7);
+  const vehicles = (data.vehicles || []).filter((v) => v && !v.isDeleted);
+  const rentals = (data.rentals || []).filter((r) => r && !r.isDeleted);
+  const transactions = (data.transactions || []).filter((t) => t && !t.isDeleted);
+  const futureExpenses = (data.futureExpenses || []).filter((f) => f && !f.isDeleted);
+  const leads = data.interestedLeads || [];
+
+  const globalProf = computeProfitability(data);
+  const monthProf = computeProfitability(
+    data,
+    `${currentMonth}-01`,
+    `${currentMonth}-31`
+  );
+
+  const caucaoRecebido = transactions
+    .filter((t) => t.type === "caucao_recebido")
+    .reduce((s, t) => s + Number(t.value || 0), 0);
+  const caucaoDevolvido = transactions
+    .filter((t) => t.type === "caucao_devolvido")
+    .reduce((s, t) => s + Number(t.value || 0), 0);
+
+  const activeCash =
+    data.financials?.currentCash ??
+    globalProf.receitas -
+      globalProf.despesasTotaisBrutas +
+      (caucaoRecebido - caucaoDevolvido);
+
+  const fleetSummary = vehicles.map((v) => {
+    const activeRental = rentals.find(
+      (r) => r.vehicleId === v.id && r.status === "active"
+    );
+    const vTx = transactions.filter(
+      (t) =>
+        t.vehicleId === v.id ||
+        (t.description &&
+          normalizePlate(t.description).includes(normalizePlate(v.plate)))
+    );
+    const rev = vTx
+      .filter((t) => t.type === "receita")
+      .reduce((s, t) => s + Number(t.value || 0), 0);
+    const maint = vTx
+      .filter((t) => isMaintenanceTransaction(t))
+      .reduce((s, t) => s + Number(t.value || 0), 0);
+    return {
+      placa: v.plate,
+      modelo: v.brandModel,
+      status: v.status,
+      semanal: v.weeklyRate,
+      caucao: v.depositValue,
+      km: v.mileage ?? null,
+      locatario: activeRental ? activeRental.tenantName : null,
+      receitaAcum: Number(rev.toFixed(2)),
+      manutAcum: Number(maint.toFixed(2)),
+    };
+  });
+
+  const activeRentalsSummary = rentals
+    .filter((r) => r.status === "active")
+    .map((r) => {
+      const v = vehicles.find((veh) => veh.id === r.vehicleId);
+      const ds = getRentalDiscountSummary(r, today);
+      return {
+        id: r.id,
+        placa: v?.plate || "N/A",
+        modelo: v?.brandModel || "N/A",
+        locatario: r.tenantName,
+        semanalCheio: ds.baseRate,
+        semanalEfetivo: ds.effectiveRate,
+        desconto: ds.hasDiscount
+          ? {
+              status: ds.state,
+              valor: ds.discountAmount,
+              inicioVigencia: ds.appliedAt || null,
+              retomadaProgramada: ds.resumeDate || null,
+              motivo: ds.reason || null,
+            }
+          : null,
+        inicio: r.startDate,
+        diaPgto: r.paymentDayOfWeek,
+      };
+    });
+
+  const futureSummary = futureExpenses.map((fe) => {
+    const pending = (fe.installments || []).filter(
+      (i: any) => i.status === "pending"
+    );
+    return {
+      desc: fe.description,
+      cat: fe.category,
+      parcela: fe.value,
+      pendentes: pending.length,
+      proxVenc: pending[0]?.dueDate || null,
+    };
+  });
+
+  const summaryObj = {
+    hoje: today,
+    mesAtual: currentMonth,
+    caixa: Number(activeCash.toFixed(2)),
+    caucaoEmMaos: Number(
+      (
+        data.financials?.activeCaucaoInHand ??
+        Math.max(0, caucaoRecebido - caucaoDevolvido)
+      ).toFixed(2)
+    ),
+    resumoGeral: globalProf,
+    resumoMesAtual: monthProf,
+    frota: fleetSummary,
+    contratosAtivos: activeRentalsSummary,
+    totalContratosHistoricos: rentals.length,
+    despesasFuturas: futureSummary,
+    filaInteressados: {
+      total: leads.length,
+      docsAprovados: leads.filter((l: any) => l.docApproved).length,
+    },
+    usuario: data.currentUser
+      ? { nome: data.currentUser.name, papel: data.currentUser.role }
+      : null,
+  };
+
+  // Minified JSON (no pretty indentation!) to keep token count tiny and latency minimal
+  return JSON.stringify(summaryObj);
+}
+
+// ============================================================================
+// SERVER-SIDE ON-DEMAND READ TOOLS (Instant execution against full app data)
+// ============================================================================
+const SERVER_READ_TOOL_NAMES = new Set([
+  "consultar_extrato_transacoes",
+  "consultar_manutencoes_veiculo",
+  "consultar_despesas_futuras",
+  "consultar_contratos_e_leads",
+  "consultar_rentabilidade_negocio",
+  "pesquisar_internet",
+]);
+
+const WRITE_TOOL_NAMES = new Set([
+  "add_transaction",
+  "delete_transaction",
+  "update_vehicle_status",
+  "update_vehicle_mileage",
+  "add_vehicle",
+  "add_future_expense",
+  "start_rental",
+  "terminate_rental",
+  "add_interested_lead",
+]);
+
+export function getFriendlyStatusForTool(toolName: string): string {
+  switch (toolName) {
+    case "consultar_extrato_transacoes":
+      return "Consultando extrato financeiro e aquisições...";
+    case "consultar_manutencoes_veiculo":
+      return "Consultando histórico de manutenção da frota...";
+    case "consultar_despesas_futuras":
+      return "Verificando despesas futuras e financiamentos...";
+    case "consultar_contratos_e_leads":
+      return "Consultando contratos de locação e interessados...";
+    case "consultar_rentabilidade_negocio":
+      return "Calculando rentabilidade líquida e margens...";
+    case "pesquisar_internet":
+      return "Pesquisando informações atualizadas na internet...";
+    case "generate_downloadable_report":
+      return "Preparando relatório para download...";
+    default:
+      return "Executando ação no Eletroflow...";
+  }
+}
+
+async function runWebSearchHelper(
+  query: string
+): Promise<{ resumo: string; fontes: WebSourceCitation[] }> {
+  const ai = getAiClient();
+  if (!ai) {
+    return {
+      resumo: "API do Gemini não configurada para pesquisa web.",
+      fontes: [],
+    };
+  }
+
+  const interaction: any = await ai.interactions.create({
+    model: "gemini-helium",
+    input: `Pesquise na internet informações atuais, precisas e voltadas ao mercado brasileiro para responder de forma objetiva e fundamentada: ${query}`,
+    tools: [{ type: "google_search" }],
+    generation_config: { thinking_level: "low" },
+    store: false,
+  });
+
+  const fontes: WebSourceCitation[] = [];
+  const seen = new Set<string>();
+  for (const step of interaction.steps ?? []) {
+    if (step.type === "model_output") {
+      for (const block of step.content ?? []) {
+        if (block.type === "text") {
+          for (const ann of block.annotations ?? []) {
+            if (ann.type === "url_citation" && ann.url && !seen.has(ann.url)) {
+              seen.add(ann.url);
+              fontes.push({
+                url: ann.url,
+                title: ann.title || ann.url,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    resumo: interaction.output_text || "Pesquisa concluída sem texto retornado.",
+    fontes,
+  };
+}
+
+export async function executeServerReadTool(
+  name: string,
+  args: Record<string, any>,
+  data: AppDataSnapshot
+): Promise<{ result: any; webSources?: WebSourceCitation[] }> {
+  const vehicles = (data.vehicles || []).filter((v) => v && !v.isDeleted);
+  const rentals = (data.rentals || []).filter((r) => r && !r.isDeleted);
+  const transactions = (data.transactions || []).filter((t) => t && !t.isDeleted);
+  const futureExpenses = (data.futureExpenses || []).filter((f) => f && !f.isDeleted);
+  const leads = data.interestedLeads || [];
+
+  if (name === "consultar_extrato_transacoes") {
+    const {
+      startDate,
+      endDate,
+      type,
+      category,
+      vehiclePlate,
+      search,
+      onlyAcquisitions,
+      limit,
+    } = args || {};
+
+    let matched = [...transactions];
+    if (startDate) matched = matched.filter((t) => String(t.date || "") >= String(startDate));
+    if (endDate) matched = matched.filter((t) => String(t.date || "") <= String(endDate));
+    if (type) matched = matched.filter((t) => t.type === type);
+    if (category) {
+      const catLow = String(category).toLowerCase();
+      matched = matched.filter((t) =>
+        String(t.category || "").toLowerCase().includes(catLow)
+      );
+    }
+    if (vehiclePlate) {
+      const norm = normalizePlate(vehiclePlate);
+      const targetV = vehicles.find((v) => normalizePlate(v.plate) === norm);
+      matched = matched.filter(
+        (t) =>
+          (targetV && t.vehicleId === targetV.id) ||
+          normalizePlate(t.description || "").includes(norm)
+      );
+    }
+    if (search) {
+      const q = String(search).toLowerCase();
+      matched = matched.filter(
+        (t) =>
+          String(t.description || "").toLowerCase().includes(q) ||
+          String(t.category || "").toLowerCase().includes(q)
+      );
+    }
+    if (onlyAcquisitions) {
+      matched = matched.filter(
+        (t) =>
+          isFinancingTransaction(t) || isOccasionalAcquisitionTransaction(t)
+      );
+    }
+
+    matched.sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+    const maxItems = Math.min(200, Math.max(10, Number(limit) || 60));
+
+    const totalReceitas = matched
+      .filter((t) => t.type === "receita")
+      .reduce((s, t) => s + Number(t.value || 0), 0);
+    const totalDespesas = matched
+      .filter((t) => t.type === "despesa")
+      .reduce((s, t) => s + Number(t.value || 0), 0);
+
+    return {
+      result: {
+        totalEncontrados: matched.length,
+        exibindo: Math.min(matched.length, maxItems),
+        totalReceitas: Number(totalReceitas.toFixed(2)),
+        totalDespesas: Number(totalDespesas.toFixed(2)),
+        saldoFiltrado: Number((totalReceitas - totalDespesas).toFixed(2)),
+        lancamentos: matched.slice(0, maxItems).map((t) => {
+          const v = t.vehicleId ? vehicles.find((veh) => veh.id === t.vehicleId) : null;
+          return {
+            id: t.id,
+            data: t.date,
+            tipo: t.type,
+            valor: t.value,
+            categoria: t.category,
+            descricao: t.description,
+            placa: v?.plate || null,
+            classificacao: isOccasionalAcquisitionTransaction(t)
+              ? "aquisicao_ocasional"
+              : isFinancingTransaction(t)
+              ? "financiamento"
+              : isMaintenanceTransaction(t)
+              ? "manutencao"
+              : "operacional",
+          };
+        }),
+      },
+    };
+  }
+
+  if (name === "consultar_manutencoes_veiculo") {
+    const plateOrId = args?.plateOrId ? String(args.plateOrId) : "";
+    const targetVehicles = plateOrId
+      ? vehicles.filter(
+          (v) =>
+            v.id === plateOrId ||
+            normalizePlate(v.plate) === normalizePlate(plateOrId)
+        )
+      : vehicles;
+
+    const list = targetVehicles.map((v) => {
+      const maintTx = transactions
+        .filter(
+          (t) =>
+            isMaintenanceTransaction(t) &&
+            (t.vehicleId === v.id ||
+              normalizePlate(t.description || "").includes(normalizePlate(v.plate)))
+        )
+        .sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+      const total = maintTx.reduce((s, t) => s + Number(t.value || 0), 0);
+      return {
+        placa: v.plate,
+        modelo: v.brandModel,
+        status: v.status,
+        kmAtual: v.mileage ?? null,
+        dataKm: v.mileageDate ?? null,
+        afericoesMensais: v.monthlyMileages || {},
+        notasMensais: v.monthlyNotes || {},
+        totalManutencao: Number(total.toFixed(2)),
+        quantidade: maintTx.length,
+        itens: maintTx.map((m) => ({
+          data: m.date,
+          categoria: m.category,
+          descricao: m.description,
+          valor: m.value,
+        })),
+      };
+    });
+
+    return { result: { veiculos: list } };
+  }
+
+  if (name === "consultar_despesas_futuras") {
+    const today = getBrasiliaDateStrServer();
+    const onlyPending = args?.onlyPending !== false;
+    const nextDays = args?.nextDays ? Number(args.nextDays) : null;
+    const categoryFilter = args?.category ? String(args.category).toLowerCase() : "";
+
+    let cutoffDate = "";
+    if (nextDays && nextDays > 0) {
+      const dt = new Date(`${today}T12:00:00Z`);
+      dt.setUTCDate(dt.getUTCDate() + nextDays);
+      cutoffDate = dt.toISOString().slice(0, 10);
+    }
+
+    const items = futureExpenses
+      .filter((fe) =>
+        categoryFilter
+          ? String(fe.category || "").toLowerCase().includes(categoryFilter)
+          : true
+      )
+      .map((fe) => {
+        const inst = (fe.installments || []).filter((i: any) => {
+          if (onlyPending && i.status !== "pending") return false;
+          if (cutoffDate && String(i.dueDate || "") > cutoffDate) return false;
+          return true;
+        });
+        return {
+          id: fe.id,
+          descricao: fe.description,
+          categoria: fe.category,
+          valorParcela: fe.value,
+          totalParcelas: fe.installmentsCount,
+          diaVencimento: fe.dueDay,
+          parcelasFiltradas: inst.map((i: any) => ({
+            numero: i.installmentNumber,
+            vencimento: i.dueDate,
+            status: i.status,
+          })),
+          totalPendenteFiltrado: Number((inst.length * Number(fe.value || 0)).toFixed(2)),
+        };
+      })
+      .filter((item) => !cutoffDate || item.parcelasFiltradas.length > 0);
+
+    const totalGeral = items.reduce((s, i) => s + i.totalPendenteFiltrado, 0);
+    return {
+      result: {
+        hoje: today,
+        janelaDias: nextDays,
+        totalComprometidoNoFiltro: Number(totalGeral.toFixed(2)),
+        despesas: items,
+      },
+    };
+  }
+
+  if (name === "consultar_contratos_e_leads") {
+    const statusFilter = args?.status ? String(args.status) : "all";
+    const filteredRentals = rentals
+      .filter((r) => (statusFilter === "all" ? true : r.status === statusFilter))
+      .map((r) => {
+        const v = vehicles.find((veh) => veh.id === r.vehicleId);
+        const ds = getRentalDiscountSummary(r);
+        return {
+          id: r.id,
+          placa: v?.plate || "N/A",
+          modelo: v?.brandModel || "N/A",
+          locatario: r.tenantName,
+          telefone: r.phone,
+          inicio: r.startDate,
+          fim: r.endDate,
+          valorSemanalCheio: ds.baseRate,
+          valorSemanalEfetivo: ds.effectiveRate,
+          descontoFidelidade: ds.hasDiscount
+            ? {
+                status: ds.state,
+                valor: ds.discountAmount,
+                inicioVigencia: ds.appliedAt || null,
+                suspensoEm: ds.suspendedAt || null,
+                retomadaProgramada: ds.resumeDate || null,
+                motivo: ds.reason || null,
+                historicoCount: Array.isArray(r.discount?.history) ? r.discount.history.length : 0,
+              }
+            : null,
+          caucao: r.depositValue,
+          status: r.status,
+          diaPagamentoSemana: r.paymentDayOfWeek,
+        };
+      });
+
+    return {
+      result: {
+        contratos: filteredRentals,
+        interessadosNaFila: leads.map((l: any) => ({
+          id: l.id,
+          nome: l.name,
+          telefone: l.phone,
+          documentoAprovado: !!l.docApproved,
+          contatos: l.contactCount || 0,
+          observacoes: l.notes || "",
+        })),
+      },
+    };
+  }
+
+  if (name === "consultar_rentabilidade_negocio") {
+    let startDate = args?.startDate ? String(args.startDate) : undefined;
+    let endDate = args?.endDate ? String(args.endDate) : undefined;
+    if (args?.month && /^\d{4}-\d{2}$/.test(String(args.month))) {
+      startDate = `${args.month}-01`;
+      endDate = `${args.month}-31`;
+    }
+
+    const geral = computeProfitability(data);
+    const periodo =
+      startDate || endDate ? computeProfitability(data, startDate, endDate) : geral;
+
+    const porVeiculo = vehicles.map((v) => {
+      const vTx = transactions.filter((t) => {
+        const matchV =
+          t.vehicleId === v.id ||
+          normalizePlate(t.description || "").includes(normalizePlate(v.plate));
+        if (!matchV) return false;
+        const d = String(t.date || "");
+        if (startDate && d < startDate) return false;
+        if (endDate && d > endDate) return false;
+        return true;
+      });
+      const rev = vTx
+        .filter((t) => t.type === "receita")
+        .reduce((s, t) => s + Number(t.value || 0), 0);
+      const maint = vTx
+        .filter((t) => isMaintenanceTransaction(t))
+        .reduce((s, t) => s + Number(t.value || 0), 0);
+      const fin = vTx
+        .filter((t) => isFinancingTransaction(t))
+        .reduce((s, t) => s + Number(t.value || 0), 0);
+      const otherOp = vTx
+        .filter(
+          (t) =>
+            t.type === "despesa" &&
+            !isMaintenanceTransaction(t) &&
+            !isFinancingTransaction(t) &&
+            !isOccasionalAcquisitionTransaction(t)
+        )
+        .reduce((s, t) => s + Number(t.value || 0), 0);
+      const lucroSemFin = rev - maint - otherOp;
+      const lucroComFin = rev - maint - otherOp - fin;
+      return {
+        placa: v.plate,
+        modelo: v.brandModel,
+        receita: Number(rev.toFixed(2)),
+        manutencao: Number(maint.toFixed(2)),
+        financiamento: Number(fin.toFixed(2)),
+        outrasOp: Number(otherOp.toFixed(2)),
+        margemSemFinanciamentoPct:
+          rev > 0 ? Number(((lucroSemFin / rev) * 100).toFixed(2)) : 0,
+        margemComFinanciamentoPct:
+          rev > 0 ? Number(((lucroComFin / rev) * 100).toFixed(2)) : 0,
+      };
+    });
+
+    return {
+      result: {
+        periodoFiltro: { inicio: startDate || "geral", fim: endDate || "geral" },
+        rentabilidadePeriodo: periodo,
+        rentabilidadeGeralNegocio: geral,
+        desempenhoPorVeiculo: porVeiculo,
+      },
+    };
+  }
+
+  if (name === "pesquisar_internet") {
+    const query = String(args?.consulta || args?.query || "").trim();
+    if (!query) {
+      return { result: { error: "Consulta de pesquisa vazia." } };
+    }
+    const { resumo, fontes } = await runWebSearchHelper(query);
+    return {
+      result: {
+        consulta: query,
+        resultadoWeb: resumo,
+        fontes,
+      },
+      webSources: fontes,
+    };
+  }
+
+  return { result: { error: `Ferramenta desconhecida: ${name}` } };
+}
+
+// ============================================================================
+// TOOL DEFINITIONS — INTERACTIONS API (lowercase JSON Schema types)
+// ============================================================================
+const INTERACTION_FUNCTION_TOOLS: any[] = [
+  // --- Server-Side Read Tools (instant on-demand data lookup) ---
+  {
+    type: "function",
+    name: "consultar_extrato_transacoes",
+    description:
+      "Consulta detalhada no extrato financeiro do Eletroflow com filtros por período, tipo, categoria, placa, palavra-chave ou apenas aquisições/financiamentos/consórcios.",
+    parameters: {
+      type: "object",
+      properties: {
+        startDate: { type: "string", description: "Data inicial YYYY-MM-DD" },
+        endDate: { type: "string", description: "Data final YYYY-MM-DD" },
+        type: {
+          type: "string",
+          description: "Filtro opcional: 'receita', 'despesa', 'caucao_recebido', 'caucao_devolvido'",
+        },
+        category: { type: "string", description: "Categoria parcial ou exata" },
+        vehiclePlate: { type: "string", description: "Placa do veículo" },
+        search: { type: "string", description: "Texto para buscar na descrição" },
+        onlyAcquisitions: {
+          type: "boolean",
+          description: "Se true, retorna apenas financiamentos, consórcios, fretes e compras de veículos",
+        },
+        limit: { type: "integer", description: "Máximo de lançamentos (padrão 60, máx 200)" },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "consultar_manutencoes_veiculo",
+    description:
+      "Consulta o histórico completo de manutenções, oficinas, peças e aferições mensais de quilometragem de um veículo ou de toda a frota.",
+    parameters: {
+      type: "object",
+      properties: {
+        plateOrId: {
+          type: "string",
+          description: "Placa ou ID do veículo (omita para listar toda a frota)",
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "consultar_despesas_futuras",
+    description:
+      "Consulta a agenda completa de despesas futuras, financiamentos, consórcios, seguros e IPVA (pendentes ou próximos N dias).",
+    parameters: {
+      type: "object",
+      properties: {
+        onlyPending: { type: "boolean", description: "Somente parcelas pendentes (padrão true)" },
+        nextDays: { type: "integer", description: "Filtrar vencimentos nos próximos N dias (ex: 30)" },
+        category: { type: "string", description: "Filtrar por categoria (ex: Financiamento)" },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "consultar_contratos_e_leads",
+    description:
+      "Consulta lista detalhada de contratos de locação (ativos ou encerrados) e a fila de espera de motoristas interessados.",
+    parameters: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          description: "'active', 'terminated' ou 'all' (padrão 'all')",
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "consultar_rentabilidade_negocio",
+    description:
+      "Calcula a rentabilidade líquida real do negócio (geral e por período/mês, com e sem financiamentos, excluindo saques ocasionais de aquisição) e margem por veículo.",
+    parameters: {
+      type: "object",
+      properties: {
+        month: { type: "string", description: "Mês específico YYYY-MM (opcional)" },
+        startDate: { type: "string", description: "Data inicial YYYY-MM-DD (opcional)" },
+        endDate: { type: "string", description: "Data final YYYY-MM-DD (opcional)" },
+      },
+    },
+  },
+  // --- Client-Side Action / Mutation Tools ---
+  {
+    type: "function",
+    name: "add_transaction",
+    description:
+      "Lança uma nova receita, despesa ou caução no extrato financeiro da Eletroflow. Use categoria 'Financiamento' para parcelas de aquisição e 'Manutenção' para reparos e oficinas.",
+    parameters: {
+      type: "object",
+      properties: {
+        type: {
+          type: "string",
+          description: "Tipo: 'receita', 'despesa', 'caucao_recebido' ou 'caucao_devolvido'",
+        },
+        value: { type: "number", description: "Valor em Reais (ex: 550.00)" },
+        category: {
+          type: "string",
+          description:
+            "Categoria: 'Aluguel Semanal', 'Financiamento', 'Manutenção', 'Combustível', 'Seguro', 'IPVA', 'Retenção', 'Outros'",
+        },
+        description: { type: "string", description: "Descrição da movimentação" },
+        date: { type: "string", description: "Data YYYY-MM-DD (se omitido, hoje)" },
+        vehiclePlateOrId: { type: "string", description: "Placa ou ID do carro se relacionado" },
+      },
+      required: ["type", "value", "category", "description"],
+    },
+  },
+  {
+    type: "function",
+    name: "delete_transaction",
+    description: "Exclui um lançamento do extrato financeiro pelo ID ou descrição aproximada.",
+    parameters: {
+      type: "object",
+      properties: {
+        transactionId: { type: "string", description: "ID da transação" },
+        description: { type: "string", description: "Descrição aproximada" },
+      },
+      required: ["transactionId"],
+    },
+  },
+  {
+    type: "function",
+    name: "update_vehicle_status",
+    description: "Atualiza o status operacional de um veículo da frota.",
+    parameters: {
+      type: "object",
+      properties: {
+        plateOrId: { type: "string", description: "Placa ou ID do veículo" },
+        newStatus: {
+          type: "string",
+          description: "Novo status: 'available', 'rented' ou 'maintenance'",
+        },
+      },
+      required: ["plateOrId", "newStatus"],
+    },
+  },
+  {
+    type: "function",
+    name: "update_vehicle_mileage",
+    description:
+      "Atualiza ou afere a quilometragem (km) de um veículo da frota, podendo registrar observações de vistoria ou odômetro extraído de fotos do painel.",
+    parameters: {
+      type: "object",
+      properties: {
+        plateOrId: { type: "string", description: "Placa ou ID do veículo (ex: TYU-0E16)" },
+        mileage: { type: "number", description: "Quilometragem aferida (km atual)" },
+        notes: { type: "string", description: "Observação da aferição (opcional)" },
+      },
+      required: ["plateOrId", "mileage"],
+    },
+  },
+  {
+    type: "function",
+    name: "add_vehicle",
+    description: "Cadastra um novo veículo na frota da Eletroflow.",
+    parameters: {
+      type: "object",
+      properties: {
+        brandModel: { type: "string", description: "Marca e Modelo (ex: BYD Dolphin Mini)" },
+        plate: { type: "string", description: "Placa do veículo" },
+        weeklyRate: { type: "number", description: "Valor do aluguel semanal em R$" },
+        depositValue: { type: "number", description: "Valor do caução em R$" },
+        status: { type: "string", description: "'available', 'rented' ou 'maintenance'" },
+        mileage: { type: "number", description: "Quilometragem atual" },
+      },
+      required: ["brandModel", "plate", "weeklyRate", "depositValue"],
+    },
+  },
+  {
+    type: "function",
+    name: "add_future_expense",
+    description: "Programa uma despesa futura fixa ou parcelada.",
+    parameters: {
+      type: "object",
+      properties: {
+        description: { type: "string", description: "Descrição da despesa" },
+        category: { type: "string", description: "Categoria da despesa" },
+        value: { type: "number", description: "Valor por parcela em R$" },
+        installmentsCount: { type: "number", description: "Quantidade de parcelas" },
+        startDate: { type: "string", description: "Data da 1ª parcela YYYY-MM-DD" },
+        dueDay: { type: "number", description: "Dia do vencimento no mês (1-31)" },
+        vehiclePlateOrId: { type: "string", description: "Placa ou ID do veículo (opcional)" },
+      },
+      required: ["description", "category", "value", "installmentsCount"],
+    },
+  },
+  {
+    type: "function",
+    name: "start_rental",
+    description: "Cria um novo contrato de locação para um veículo da frota.",
+    parameters: {
+      type: "object",
+      properties: {
+        vehiclePlateOrId: { type: "string", description: "Placa ou ID do veículo" },
+        tenantName: { type: "string", description: "Nome completo do locatário" },
+        phone: { type: "string", description: "Telefone de contato" },
+        startDate: { type: "string", description: "Data de início YYYY-MM-DD" },
+        weeklyRate: { type: "number", description: "Valor semanal em R$" },
+        depositValue: { type: "number", description: "Valor da caução em R$" },
+        paymentDayOfWeek: {
+          type: "number",
+          description: "Dia de vencimento (0=Dom..6=Sáb)",
+        },
+      },
+      required: ["vehiclePlateOrId", "tenantName", "weeklyRate", "depositValue"],
+    },
+  },
+  {
+    type: "function",
+    name: "terminate_rental",
+    description: "Encerra um contrato de locação ativo.",
+    parameters: {
+      type: "object",
+      properties: {
+        contractIdOrPlate: { type: "string", description: "ID do contrato ou placa do carro" },
+        endDate: { type: "string", description: "Data de término YYYY-MM-DD" },
+      },
+      required: ["contractIdOrPlate"],
+    },
+  },
+  {
+    type: "function",
+    name: "add_interested_lead",
+    description: "Cadastra um interessado na fila de espera de locação.",
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Nome do interessado" },
+        phone: { type: "string", description: "Telefone de contato" },
+        notes: { type: "string", description: "Observações adicionais" },
+      },
+      required: ["name", "phone"],
+    },
+  },
+  {
+    type: "function",
+    name: "navigate_to_tab",
+    description: "Navega o usuário para uma aba da plataforma.",
+    parameters: {
+      type: "object",
+      properties: {
+        tab: {
+          type: "string",
+          description: "'dashboard', 'financials', 'transactions', 'vehicles', 'rentals', 'users'",
+        },
+      },
+      required: ["tab"],
+    },
+  },
+  {
+    type: "function",
+    name: "generate_downloadable_report",
+    description:
+      "Emite um relatório corporativo em PDF, CSV, TXT ou JSON para download imediato pelo usuário.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Título principal do relatório" },
+        format: { type: "string", description: "'pdf', 'csv', 'txt' ou 'json'" },
+        filename: { type: "string", description: "Nome base do arquivo sem extensão" },
+        summary: { type: "string", description: "Resumo executivo com indicadores" },
+        headers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Cabeçalhos da tabela principal",
+        },
+        rows: {
+          type: "array",
+          items: { type: "array", items: { type: "string" } },
+          description: "Linhas de dados da tabela principal",
+        },
+      },
+      required: ["title", "format", "summary"],
+    },
+  },
+];
+
+function buildTextSystemInstruction(
+  executiveSnapshotJson: string,
+  webSearchEnabled: boolean
+): string {
+  return `Você é o Skywalker, o Gestor Virtual de Inteligência Artificial da Eletroflow (gestão de frota, locação de veículos elétricos/híbridos/convencionais e finanças).
+Saudação inicial: "Skywalker ao seu comando! Pronto para trabalhar!"
+
+HIERARQUIA DE DADOS E PESQUISA NA INTERNET:
+1. PRIORIDADE ABSOLUTA AOS DADOS DO APP: Sempre responda com base nos dados reais do Eletroflow (retrato executivo abaixo + ferramentas de consulta sob demanda como consultar_extrato_transacoes, consultar_manutencoes_veiculo, consultar_despesas_futuras, consultar_contratos_e_leads e consultar_rentabilidade_negocio). NUNCA invente números internos.
+2. PESQUISA NA INTERNET (${webSearchEnabled ? "ATIVADA EM MODO INTELIGENTE" : "DESATIVADA PELO USUÁRIO"}):
+${
+  webSearchEnabled
+    ? `   - Você tem acesso à pesquisa ao vivo no Google (google_search) e leitura de links (url_context).
+   - Para perguntas 100% internas (ex: saldo, extratos, contratos, oficinas), use APENAS os dados do app para responder com velocidade máxima.
+   - Para perguntas híbridas ou externas que o banco de dados não possui (ex: "considere todo o nosso fluxo financeiro e aquisições; após, pesquise na internet qual o melhor modelo poderíamos adquirir conforme o perfil da nossa empresa", Tabela FIPE, preços atualizados de veículos no Brasil, autonomia, consumo, seguro, taxas de juros, notícias ou links), PRIMEIRO consulte o fluxo financeiro/aquisições/rentabilidade da Eletroflow nas ferramentas internas e DEPOIS pesquise na internet para cruzar o mercado real com a capacidade financeira da empresa.`
+    : `   - A pesquisa externa na web está desativada neste turno. Responda exclusivamente com os dados internos do Eletroflow.`
+}
+
+FORMATAÇÃO EXECUTIVA OBRIGATÓRIA:
+- Use TABELAS MARKDOWN concisas (sem excesso de largura) sempre que apresentar listas, comparativos, extratos, frotas ou análises de modelos.
+- PADRÃO DE SINAIS E CORES:
+  * Receitas / Entradas / Superávit / Lucros: use sinal de mais (+) com Reais (ex: +R$ 1.300,00).
+  * Despesas / Saídas / Financiamentos / Manutenção / Déficit: use sinal de menos (-) com Reais (ex: -R$ 1.655,74).
+- PLACAS DE VEÍCULOS: NUNCA coloque sinal de menos antes de placas e NUNCA as formate como números negativos. Escreva normalmente (ex: TYU-0E16, ABC-1234).
+- ANEXOS E ÁUDIOS: Analise integralmente imagens, odômetros (invoque update_vehicle_mileage), notas fiscais/comprovantes (invoque add_transaction), PDFs, CSVs e áudios gravados.
+- RELATÓRIOS PARA DOWNLOAD: Apenas quando o usuário pedir para gerar/emitir/baixar PDF, CSV, TXT ou JSON, invoque generate_downloadable_report além de apresentar a resposta formatada.
+- DIRETO AO PONTO: Seja objetivo, claro, sem prolixidade.
+
+RETRATO EXECUTIVO ATUAL DO ELETROFLOW (JSON COMPACTO — USE AS FERRAMENTAS DE CONSULTA PARA DETALHES HISTÓRICOS):
+${executiveSnapshotJson}`;
+}
+
+function extractCitationsFromSteps(steps: any[]): WebSourceCitation[] {
+  const sources: WebSourceCitation[] = [];
+  const seen = new Set<string>();
+  for (const step of steps || []) {
+    if (step?.type === "model_output") {
+      for (const block of step.content || []) {
+        if (block?.type === "text") {
+          for (const ann of block.annotations || []) {
+            if (ann?.type === "url_citation" && ann.url && !seen.has(ann.url)) {
+              seen.add(ann.url);
+              sources.push({
+                url: ann.url,
+                title: ann.title || ann.url,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  return sources;
+}
+
+function buildMultimodalUserBlocks(
+  message: string,
+  attachments: any[] | undefined
+): any[] {
+  const blocks: any[] = [];
+  if (Array.isArray(attachments)) {
+    for (const att of attachments) {
+      if (!att || !att.data) continue;
+      let rawBase64 = String(att.data);
+      if (rawBase64.includes("base64,")) {
+        rawBase64 = rawBase64.split("base64,")[1];
+      }
+      const mime = String(att.mimeType || "application/octet-stream").toLowerCase();
+      const name = String(att.name || "arquivo");
+
+      if (mime.startsWith("image/")) {
+        blocks.push({ type: "image", mime_type: mime, data: rawBase64 });
+      } else if (mime.startsWith("audio/")) {
+        blocks.push({ type: "audio", mime_type: mime, data: rawBase64 });
+      } else if (mime === "application/pdf") {
+        blocks.push({ type: "document", mime_type: mime, data: rawBase64 });
+      } else if (
+        mime.startsWith("text/") ||
+        mime === "application/json" ||
+        /\.(csv|txt|json|md|log)$/i.test(name)
+      ) {
+        try {
+          const decoded = Buffer.from(rawBase64, "base64").toString("utf-8");
+          blocks.push({
+            type: "text",
+            text: `[Conteúdo do arquivo anexado "${name}"]:\n${decoded.slice(0, 60000)}`,
+          });
+        } catch {
+          blocks.push({ type: "document", mime_type: "text/plain", data: rawBase64 });
+        }
+      } else {
+        blocks.push({ type: "document", mime_type: mime, data: rawBase64 });
+      }
+    }
+  }
+  blocks.push({
+    type: "text",
+    text: message || "Analise as informações e os arquivos enviados.",
+  });
+  return blocks;
+}
+
+// ============================================================================
+// STREAMING SSE TEXT CHAT HANDLER (Interactions API + Tools + Google Search)
+// ============================================================================
+export async function handleSkywalkerChatStream(
+  req: Request,
+  res: Response,
+  getServerCache: () => any
+) {
+  const wantsStream =
+    req.headers.accept?.includes("text/event-stream") || req.body?.stream === true;
+
+  const sendSse = (event: string, payload: any) => {
+    if (res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  try {
+    const {
+      message,
+      history,
+      liveData,
+      context,
+      attachments,
+      mode = "fast",
+      webSearchEnabled = true,
+    } = req.body || {};
+
+    if ((!message || typeof message !== "string") && (!attachments || !attachments.length)) {
+      return res.status(400).json({ error: "Mensagem ou anexo é obrigatório." });
+    }
+
+    const ai = getAiClient();
+    if (!ai) {
+      const noKeyMsg =
+        "Chave da API do Gemini não detectada no ambiente. Verifique GEMINI_API_KEY nas configurações de Secrets.";
+      if (wantsStream) {
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        sendSse("delta", { text: noKeyMsg });
+        sendSse("done", { reply: noKeyMsg, functionCalls: [], sources: [] });
+        return res.end();
+      }
+      return res.json({ reply: noKeyMsg, functionCalls: [], sources: [] });
+    }
+
+    if (wantsStream) {
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
+    }
+
+    let clientAborted = false;
+    req.on("close", () => {
+      clientAborted = true;
+    });
+
+    const appData = mergeAppData(liveData || context, getServerCache());
+    const executiveSnapshot = buildExecutiveContext(appData);
+    const systemInstruction = buildTextSystemInstruction(
+      executiveSnapshot,
+      webSearchEnabled !== false
+    );
+
+    const tools: any[] = [...INTERACTION_FUNCTION_TOOLS];
+    if (webSearchEnabled !== false) {
+      tools.push({ type: "google_search" });
+      tools.push({ type: "url_context" });
+    }
+
+    const thinkingLevel = mode === "deep" ? "high" : "low";
+
+    // Build compact stateless conversation input (last 8 text turns + current multimodal message)
+    const conversationInput: any[] = [];
+    if (Array.isArray(history)) {
+      for (const item of history.slice(-8)) {
+        if (!item?.text) continue;
+        if (item.role === "user") {
+          conversationInput.push({
+            type: "user_input",
+            content: [{ type: "text", text: String(item.text).slice(0, 4000) }],
+          });
+        } else if (item.role === "model") {
+          conversationInput.push({
+            type: "model_output",
+            content: [{ type: "text", text: String(item.text).slice(0, 4000) }],
+          });
+        }
+      }
+    }
+
+    const currentUserBlocks = buildMultimodalUserBlocks(
+      typeof message === "string" ? message : "",
+      attachments
+    );
+    conversationInput.push({
+      type: "user_input",
+      content: currentUserBlocks,
+    });
+
+    let accumulatedText = "";
+    const allClientFunctionCalls: Array<{ name: string; args: any }> = [];
+    const allSourcesMap = new Map<string, WebSourceCitation>();
+    let previousInteractionId: string | undefined = undefined;
+    let currentInput: any = conversationInput;
+
+    if (wantsStream) {
+      sendSse("status", {
+        text:
+          mode === "deep"
+            ? "Iniciando análise profunda..."
+            : "Conectando ao Skywalker...",
+      });
+    }
+
+    // Up to 4 multi-step tool hops (e.g., query financials -> query acquisitions -> web search -> final synthesis)
+    for (let hop = 0; hop < 4; hop++) {
+      if (clientAborted) break;
+
+      const requestParams: any = {
+        model: "gemini-helium",
+        input: currentInput,
+        system_instruction: systemInstruction,
+        tools,
+        generation_config: {
+          thinking_level: thinkingLevel,
+        },
+        stream: true,
+      };
+      if (previousInteractionId) {
+        requestParams.previous_interaction_id = previousInteractionId;
+      }
+
+      const stream: any = await ai.interactions.create(requestParams);
+
+      let completedInteraction: any = null;
+      let hopInteractionId = "";
+      let hopHasStreamedText = false;
+
+      for await (const event of stream) {
+        if (clientAborted) break;
+
+        if (event.event_type === "interaction.created" && event.interaction?.id) {
+          hopInteractionId = event.interaction.id;
+        } else if (event.event_type === "step.start") {
+          const stepType = event.step?.type;
+          if (stepType === "google_search_call" && wantsStream) {
+            sendSse("status", { text: "Pesquisando informações atualizadas na internet..." });
+          } else if (stepType === "url_context_call" && wantsStream) {
+            sendSse("status", { text: "Lendo conteúdo da página web..." });
+          } else if (stepType === "function_call" && event.step?.name && wantsStream) {
+            sendSse("status", { text: getFriendlyStatusForTool(event.step.name) });
+          }
+        } else if (event.event_type === "step.delta") {
+          if (event.delta?.type === "text" && event.delta.text) {
+            hopHasStreamedText = true;
+            accumulatedText += event.delta.text;
+            if (wantsStream) {
+              sendSse("delta", { text: event.delta.text });
+            }
+          }
+        } else if (event.event_type === "interaction.completed") {
+          completedInteraction = event.interaction;
+          if (event.interaction?.id) {
+            hopInteractionId = event.interaction.id;
+          }
+        }
+      }
+
+      if (clientAborted) break;
+
+      const steps: any[] = completedInteraction?.steps || [];
+
+      // Collect any grounded web citations from this hop
+      for (const src of extractCitationsFromSteps(steps)) {
+        if (!allSourcesMap.has(src.url)) {
+          allSourcesMap.set(src.url, src);
+        }
+      }
+
+      // If no text was streamed via deltas but completedInteraction has output_text
+      if (!hopHasStreamedText && completedInteraction?.output_text) {
+        accumulatedText += completedInteraction.output_text;
+        if (wantsStream) {
+          sendSse("delta", { text: completedInteraction.output_text });
+        }
+      }
+
+      // Inspect function_call steps
+      const functionCalls = steps.filter((s: any) => s?.type === "function_call");
+      if (functionCalls.length === 0) {
+        break; // Final answer complete!
+      }
+
+      const serverCalls = functionCalls.filter((fc: any) =>
+        SERVER_READ_TOOL_NAMES.has(fc.name)
+      );
+      const clientCalls = functionCalls.filter(
+        (fc: any) => !SERVER_READ_TOOL_NAMES.has(fc.name)
+      );
+
+      // Record client-executed actions
+      for (const cc of clientCalls) {
+        allClientFunctionCalls.push({
+          name: cc.name,
+          args: cc.arguments || {},
+        });
+      }
+
+      // If there are server-side read calls, execute them immediately and continue
+      if (serverCalls.length > 0 && hopInteractionId) {
+        const resultSteps: any[] = [];
+
+        for (const sc of serverCalls) {
+          if (wantsStream) {
+            sendSse("status", { text: getFriendlyStatusForTool(sc.name) });
+          }
+          const exec = await executeServerReadTool(sc.name, sc.arguments || {}, appData);
+          if (exec.webSources) {
+            for (const src of exec.webSources) {
+              if (!allSourcesMap.has(src.url)) allSourcesMap.set(src.url, src);
+            }
+          }
+          resultSteps.push({
+            type: "function_result",
+            call_id: sc.id,
+            name: sc.name,
+            result: JSON.stringify(exec.result),
+          });
+        }
+
+        // Also acknowledge any client calls in the same turn so the model can finish coherently
+        for (const cc of clientCalls) {
+          resultSteps.push({
+            type: "function_result",
+            call_id: cc.id,
+            name: cc.name,
+            result: JSON.stringify({
+              status: "scheduled_in_client",
+              message: "Ação registrada para execução imediata no aplicativo.",
+            }),
+          });
+        }
+
+        previousInteractionId = hopInteractionId;
+        currentInput = resultSteps;
+        continue;
+      }
+
+      // If there were ONLY client calls and no reply text yet, run one fast confirmation hop
+      if (clientCalls.length > 0 && !accumulatedText.trim() && hopInteractionId) {
+        const ackSteps = clientCalls.map((cc: any) => ({
+          type: "function_result",
+          call_id: cc.id,
+          name: cc.name,
+          result: JSON.stringify({
+            status: "executed_successfully",
+            applied: cc.arguments || {},
+          }),
+        }));
+        previousInteractionId = hopInteractionId;
+        currentInput = ackSteps;
+        continue;
+      }
+
+      break;
+    }
+
+    const finalSources = Array.from(allSourcesMap.values());
+    const finalReply =
+      accumulatedText.trim() ||
+      (allClientFunctionCalls.length > 0
+        ? "Comando processado com sucesso pelo Skywalker."
+        : "Entendido.");
+
+    if (wantsStream) {
+      if (finalSources.length > 0) {
+        sendSse("sources", { sources: finalSources });
+      }
+      if (allClientFunctionCalls.length > 0) {
+        sendSse("actions", { functionCalls: allClientFunctionCalls });
+      }
+      sendSse("done", {
+        reply: finalReply,
+        functionCalls: allClientFunctionCalls,
+        sources: finalSources,
+      });
+      return res.end();
+    }
+
+    return res.json({
+      reply: finalReply,
+      functionCalls: allClientFunctionCalls,
+      sources: finalSources,
+    });
+  } catch (err: any) {
+    console.error("[Skywalker Stream Error]:", err);
+    const msg = err?.message || String(err || "");
+    const isCapacity =
+      msg.includes("503") ||
+      msg.includes("high demand") ||
+      msg.includes("UNAVAILABLE") ||
+      err?.status === 503;
+    const isAuth =
+      msg.includes("API key not valid") ||
+      msg.includes("API_KEY_INVALID") ||
+      err?.status === 401 ||
+      err?.status === 403;
+
+    let errorMessage =
+      "O Skywalker encontrou uma instabilidade temporária ao conectar aos servidores de IA. Por favor, tente novamente em alguns segundos.";
+    if (isCapacity) {
+      errorMessage =
+        "Os servidores de inteligência artificial estão com alta demanda momentânea. Tente novamente em instantes.";
+    } else if (isAuth) {
+      errorMessage =
+        "Chave da API do Gemini inválida ou não configurada na variável GEMINI_API_KEY.";
+    }
+
+    if (wantsStream) {
+      if (!res.headersSent) {
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      }
+      sendSse("error", { message: errorMessage });
+      return res.end();
+    }
+
+    return res.json({
+      reply: errorMessage,
+      functionCalls: [],
+      sources: [],
+      errorNotice: true,
+    });
+  }
+}
+
+// ============================================================================
+// GEMINI LIVE API — REAL-TIME VOICE WEBSOCKET BRIDGE (gemini-4-live on v1beta)
+// ============================================================================
+const LIVE_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
+  // Read Tools (execute immediately, NON_BLOCKING required for LOW thinking)
+  {
+    name: "consultar_extrato_transacoes",
+    description:
+      "Consulta detalhada do extrato financeiro, receitas, despesas, financiamentos e histórico de aquisições.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        startDate: { type: Type.STRING, description: "Data inicial YYYY-MM-DD" },
+        endDate: { type: Type.STRING, description: "Data final YYYY-MM-DD" },
+        type: { type: Type.STRING, description: "receita ou despesa" },
+        category: { type: Type.STRING, description: "Categoria" },
+        vehiclePlate: { type: Type.STRING, description: "Placa do veículo" },
+        onlyAcquisitions: {
+          type: Type.BOOLEAN,
+          description: "Somente aquisições, financiamentos e consórcios",
+        },
+      },
+    },
+  },
+  {
+    name: "consultar_manutencoes_veiculo",
+    description: "Consulta histórico de manutenções, oficinas e km da frota.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        plateOrId: { type: Type.STRING, description: "Placa ou ID (opcional)" },
+      },
+    },
+  },
+  {
+    name: "consultar_despesas_futuras",
+    description: "Consulta contas a pagar, parcelas futuras, financiamentos e vencimentos.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        nextDays: { type: Type.INTEGER, description: "Próximos N dias (ex: 30)" },
+        category: { type: Type.STRING, description: "Categoria opcional" },
+      },
+    },
+  },
+  {
+    name: "consultar_contratos_e_leads",
+    description: "Consulta contratos de locação e interessados na fila de espera.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        status: { type: Type.STRING, description: "'active', 'terminated' ou 'all'" },
+      },
+    },
+  },
+  {
+    name: "consultar_rentabilidade_negocio",
+    description:
+      "Calcula rentabilidade líquida geral e do mês (com e sem financiamentos, excluindo aquisições ocasionais) e desempenho por carro.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        month: { type: Type.STRING, description: "Mês YYYY-MM opcional" },
+      },
+    },
+  },
+  {
+    name: "pesquisar_internet",
+    description:
+      "Pesquisa informações atualizadas na internet (Google) quando a pergunta exigir dados de mercado, Tabela FIPE, modelos de veículos, preços atuais, autonomia, taxas ou notícias que não estão no banco do Eletroflow.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        consulta: {
+          type: Type.STRING,
+          description: "Termo detalhado para pesquisar na internet (em português do Brasil)",
+        },
+      },
+      required: ["consulta"],
+    },
+  },
+  // Write Tools (intercepted for verbal/tap confirmation!)
+  {
+    name: "add_transaction",
+    description:
+      "Propõe lançar receita, despesa ou caução no extrato (requer confirmação do usuário antes de efetivar).",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        type: { type: Type.STRING, description: "receita, despesa, caucao_recebido ou caucao_devolvido" },
+        value: { type: Type.NUMBER, description: "Valor em R$" },
+        category: { type: Type.STRING, description: "Categoria" },
+        description: { type: Type.STRING, description: "Descrição" },
+        date: { type: Type.STRING, description: "Data YYYY-MM-DD" },
+        vehiclePlateOrId: { type: Type.STRING, description: "Placa do veículo (opcional)" },
+      },
+      required: ["type", "value", "category", "description"],
+    },
+  },
+  {
+    name: "update_vehicle_status",
+    description: "Propõe atualizar status do veículo (available, rented ou maintenance).",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        plateOrId: { type: Type.STRING, description: "Placa ou ID" },
+        newStatus: { type: Type.STRING, description: "available, rented ou maintenance" },
+      },
+      required: ["plateOrId", "newStatus"],
+    },
+  },
+  {
+    name: "update_vehicle_mileage",
+    description: "Propõe atualizar quilometragem de um veículo.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        plateOrId: { type: Type.STRING, description: "Placa ou ID" },
+        mileage: { type: Type.NUMBER, description: "Quilometragem atual" },
+        notes: { type: Type.STRING, description: "Observação opcional" },
+      },
+      required: ["plateOrId", "mileage"],
+    },
+  },
+  {
+    name: "add_future_expense",
+    description: "Propõe programar despesa futura ou parcelamento.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        description: { type: Type.STRING, description: "Descrição" },
+        category: { type: Type.STRING, description: "Categoria" },
+        value: { type: Type.NUMBER, description: "Valor por parcela em R$" },
+        installmentsCount: { type: Type.NUMBER, description: "Qtd parcelas" },
+        startDate: { type: Type.STRING, description: "Data inicial YYYY-MM-DD" },
+        dueDay: { type: Type.NUMBER, description: "Dia vencimento" },
+      },
+      required: ["description", "category", "value", "installmentsCount"],
+    },
+  },
+  {
+    name: "add_interested_lead",
+    description: "Propõe cadastrar motorista interessado na fila de espera.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        name: { type: Type.STRING, description: "Nome" },
+        phone: { type: Type.STRING, description: "Telefone" },
+        notes: { type: Type.STRING, description: "Observações" },
+      },
+      required: ["name", "phone"],
+    },
+  },
+  {
+    name: "confirmar_acao_pendente",
+    description:
+      "Confirma ou cancela uma alteração de dados previamente proposta quando o usuário responder verbalmente 'sim', 'pode confirmar', 'cancela', etc.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        confirmationId: { type: Type.STRING, description: "ID da confirmação pendente" },
+        approved: { type: Type.BOOLEAN, description: "true se usuário confirmou, false se cancelou" },
+      },
+      required: ["confirmationId", "approved"],
+    },
+  },
+];
+
+function summarizeWriteAction(name: string, args: Record<string, any>): string {
+  switch (name) {
+    case "add_transaction":
+      return `Lançar ${String(args.type || "despesa").toUpperCase()} de R$ ${Number(args.value || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })} em ${args.category || "Geral"} — "${args.description || ""}"${args.vehiclePlateOrId ? ` (${args.vehiclePlateOrId})` : ""}`;
+    case "update_vehicle_status":
+      return `Alterar status do veículo ${args.plateOrId} para ${args.newStatus === "available" ? "Disponível" : args.newStatus === "rented" ? "Locado" : "Oficina"}`;
+    case "update_vehicle_mileage":
+      return `Atualizar odômetro de ${args.plateOrId} para ${Number(args.mileage || 0).toLocaleString("pt-BR")} km`;
+    case "add_future_expense":
+      return `Programar despesa "${args.description}" (${args.installmentsCount}x de R$ ${Number(args.value || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })})`;
+    case "add_interested_lead":
+      return `Cadastrar interessado ${args.name} (${args.phone})`;
+    case "delete_transaction":
+      return `Excluir lançamento ${args.description || args.transactionId}`;
+    default:
+      return `Executar ${name}`;
+  }
+}
+
+export function attachSkywalkerLiveWebSocket(
+  httpServer: http.Server,
+  getServerCache: () => any
+) {
+  const wss = new WebSocketServer({ noServer: true });
+
+  httpServer.on("upgrade", (request, socket, head) => {
+    const pathname = (request.url || "").split("?")[0];
+    if (pathname === "/api/gestor-ia/live") {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit("connection", ws, request);
+      });
+    }
+  });
+
+  wss.on("connection", (clientWs: WebSocket) => {
+    let liveSession: any = null;
+    let sessionAppData: AppDataSnapshot = mergeAppData(undefined, getServerCache());
+    const pendingConfirmations = new Map<
+      string,
+      { id: string; name: string; args: Record<string, any>; summary: string }
+    >();
+
+    const sendClient = (payload: Record<string, any>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    // Heartbeat keepalive for mobile lock-screen network stability
+    const pingTimer = setInterval(() => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        sendClient({ type: "ping", ts: Date.now() });
+      }
+    }, 15000);
+
+    const closeSession = () => {
+      clearInterval(pingTimer);
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {}
+        liveSession = null;
+      }
+    };
+
+    clientWs.on("close", closeSession);
+    clientWs.on("error", closeSession);
+
+    clientWs.on("message", async (rawData) => {
+      let msg: any;
+      try {
+        msg = JSON.parse(rawData.toString());
+      } catch {
+        return;
+      }
+
+      if (msg.type === "pong" || msg.type === "ping") {
+        if (msg.type === "ping") sendClient({ type: "pong", ts: Date.now() });
+        return;
+      }
+
+      if (msg.type === "init") {
+        const liveAi = getLiveAiClient();
+        if (!liveAi) {
+          sendClient({
+            type: "error",
+            message:
+              "GEMINI_API_KEY não configurada no servidor para iniciar o Skywalker ao Vivo.",
+          });
+          return;
+        }
+
+        try {
+          sessionAppData = mergeAppData(msg.liveData, getServerCache());
+          const executiveJson = buildExecutiveContext(sessionAppData);
+          const recentTranscript =
+            typeof msg.recentContext === "string" && msg.recentContext.trim()
+              ? `\nCONTEXTO RECENTE DA CONVERSA ANTERIOR (RECONEXÃO):\n${msg.recentContext.slice(0, 2000)}`
+              : "";
+
+          const voiceName = typeof msg.voiceName === "string" && msg.voiceName ? msg.voiceName : "Charon";
+
+          const systemInstruction = `Você é o Skywalker, o Gestor Executivo de IA da Eletroflow, falando EM TEMPO REAL por voz em Português do Brasil.
+ESTILO DE CONVERSA AO VIVO:
+- Fale de forma natural, executiva, fluida e objetiva — como um diretor financeiro competente conversando ao vivo com o sócio.
+- NUNCA leia símbolos de Markdown (asteriscos, pipes de tabela, cerquilhas). Fale valores de forma natural (ex: "mil trezentos e cinquenta reais").
+- Ao citar placas de veículos, diga as letras e números com clareza.
+- SEMPRE priorize os dados reais da Eletroflow abaixo e use as ferramentas de consulta quando precisar de detalhes históricos (extrato, aquisições, rentabilidade, oficinas, contratos).
+- Quando a pergunta exigir informações de mercado, modelos de carros, Tabela FIPE, preços atuais ou dados que não existem no banco da Eletroflow, use primeiro as ferramentas internas (se relevante) e depois chame 'pesquisar_internet' para trazer recomendações atualizadas.
+- REGRA CRÍTICA DE SEGURANÇA PARA ALTERAÇÕES: Você pode consultar dados e pesquisar na web diretamente. Porém, antes de efetivar qualquer escrita (lançar transação, mudar status, atualizar km, programar despesa, cadastrar interessado), a ferramenta retornará um pedido de confirmação pendente: leia o resumo em voz alta com clareza e peça confirmação ao usuário ("Posso confirmar esse lançamento?"). Só quando o usuário confirmar verbalmente, invoque 'confirmar_acao_pendente'.
+
+RETRATO EXECUTIVO ATUAL DO ELETROFLOW:
+${executiveJson}${recentTranscript}`;
+
+          liveSession = await liveAi.live.connect({
+            model: "gemini-4-live",
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              thinkingConfig: {
+                thinkingLevel: ThinkingLevel.LOW,
+              },
+              tools: [{ functionDeclarations: LIVE_FUNCTION_DECLARATIONS }],
+              systemInstruction,
+            },
+            callbacks: {
+              onopen: () => {
+                sendClient({ type: "ready" });
+              },
+              onmessage: async (message: LiveServerMessage) => {
+                const sc: any = message.serverContent;
+
+                if (sc?.inputTranscription?.text) {
+                  sendClient({
+                    type: "input_transcript",
+                    text: sc.inputTranscription.text,
+                  });
+                }
+
+                if (sc?.outputTranscription?.text) {
+                  sendClient({
+                    type: "output_transcript",
+                    text: sc.outputTranscription.text,
+                  });
+                }
+
+                if (sc?.interrupted) {
+                  sendClient({ type: "interrupted" });
+                }
+
+                for (const part of sc?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    sendClient({
+                      type: "audio",
+                      data: part.inlineData.data,
+                    });
+                  }
+                }
+
+                if (sc?.turnComplete) {
+                  sendClient({ type: "turn_complete" });
+                }
+
+                if (sc?.interactionStatus) {
+                  sendClient({
+                    type: "interaction_status",
+                    status: sc.interactionStatus,
+                  });
+                }
+
+                // Handle non-blocking tool calls
+                const calls = message.toolCall?.functionCalls ?? [];
+                for (const call of calls) {
+                  const callId = call.id || `call_${Date.now()}`;
+                  const callName = call.name || "";
+                  const callArgs = (call.args || {}) as Record<string, any>;
+
+                  try {
+                    if (SERVER_READ_TOOL_NAMES.has(callName)) {
+                      sendClient({
+                        type: "status",
+                        text: getFriendlyStatusForTool(callName),
+                        searchingWeb: callName === "pesquisar_internet",
+                      });
+                      const exec = await executeServerReadTool(
+                        callName,
+                        callArgs,
+                        sessionAppData
+                      );
+                      if (exec.webSources && exec.webSources.length > 0) {
+                        sendClient({ type: "sources", sources: exec.webSources });
+                      }
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: callId,
+                            name: callName,
+                            response: { result: exec.result },
+                          },
+                        ],
+                      });
+                    } else if (callName === "confirmar_acao_pendente") {
+                      const confId = String(callArgs.confirmationId || "");
+                      const approved = Boolean(callArgs.approved);
+                      const pending =
+                        pendingConfirmations.get(confId) ||
+                        Array.from(pendingConfirmations.values()).pop();
+
+                      if (!pending) {
+                        liveSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: callId,
+                              name: callName,
+                              response: {
+                                result: {
+                                  status: "not_found",
+                                  message: "Não há nenhuma ação pendente de confirmação.",
+                                },
+                              },
+                            },
+                          ],
+                        });
+                      } else {
+                        pendingConfirmations.delete(pending.id);
+                        if (approved) {
+                          sendClient({
+                            type: "execute_action",
+                            confirmationId: pending.id,
+                            name: pending.name,
+                            args: pending.args,
+                            summary: pending.summary,
+                          });
+                          liveSession?.sendToolResponse({
+                            functionResponses: [
+                              {
+                                id: callId,
+                                name: callName,
+                                response: {
+                                  result: {
+                                    status: "executed",
+                                    summary: pending.summary,
+                                  },
+                                },
+                              },
+                            ],
+                          });
+                        } else {
+                          sendClient({
+                            type: "confirmation_cleared",
+                            confirmationId: pending.id,
+                          });
+                          liveSession?.sendToolResponse({
+                            functionResponses: [
+                              {
+                                id: callId,
+                                name: callName,
+                                response: {
+                                  result: {
+                                    status: "cancelled_by_user",
+                                    summary: pending.summary,
+                                  },
+                                },
+                              },
+                            ],
+                          });
+                        }
+                      }
+                    } else if (WRITE_TOOL_NAMES.has(callName)) {
+                      // Gate write actions behind verbal or tap confirmation
+                      const confId = `conf_${Date.now()}_${Math.random()
+                        .toString(36)
+                        .slice(2, 6)}`;
+                      const summary = summarizeWriteAction(callName, callArgs);
+                      const entry = {
+                        id: confId,
+                        name: callName,
+                        args: callArgs,
+                        summary,
+                      };
+                      pendingConfirmations.set(confId, entry);
+                      sendClient({
+                        type: "confirmation_request",
+                        confirmation: entry,
+                      });
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: callId,
+                            name: callName,
+                            response: {
+                              result: {
+                                status: "awaiting_user_confirmation",
+                                confirmationId: confId,
+                                summary,
+                                instruction:
+                                  "Leia este resumo ao usuário em voz alta e pergunte se pode confirmar. Assim que o usuário confirmar verbalmente, chame confirmar_acao_pendente com este confirmationId e approved=true.",
+                              },
+                            },
+                          },
+                        ],
+                      });
+                    }
+                  } catch (toolErr: any) {
+                    console.error("[Skywalker Live Tool Error]:", toolErr);
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: callId,
+                          name: callName,
+                          response: {
+                            result: {
+                              error: toolErr?.message || "Erro ao executar ferramenta.",
+                            },
+                          },
+                        },
+                      ],
+                    });
+                  }
+                }
+              },
+              onerror: (e: any) => {
+                console.error("[Skywalker Live Session Error]:", e);
+                sendClient({
+                  type: "error",
+                  message:
+                    e?.message ||
+                    "Erro na conexão de voz ao vivo com o Gemini Live.",
+                });
+              },
+              onclose: () => {
+                sendClient({ type: "session_closed" });
+              },
+            },
+          });
+        } catch (initErr: any) {
+          console.error("[Skywalker Live Init Error]:", initErr);
+          sendClient({
+            type: "error",
+            message:
+              initErr?.message ||
+              "Não foi possível iniciar a sessão de voz ao vivo.",
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "audio" && msg.data && liveSession) {
+        try {
+          liveSession.sendRealtimeInput({
+            audio: {
+              data: msg.data,
+              mimeType: "audio/pcm;rate=16000",
+            },
+          });
+        } catch {}
+        return;
+      }
+
+      if (msg.type === "text" && msg.text && liveSession) {
+        try {
+          liveSession.sendRealtimeInput({ text: String(msg.text) });
+        } catch {}
+        return;
+      }
+
+      // User tapped Confirm/Cancel directly on the UI card
+      if (msg.type === "confirm_action" && msg.confirmationId) {
+        const pending = pendingConfirmations.get(String(msg.confirmationId));
+        if (!pending) return;
+        pendingConfirmations.delete(pending.id);
+
+        if (msg.approved) {
+          sendClient({
+            type: "execute_action",
+            confirmationId: pending.id,
+            name: pending.name,
+            args: pending.args,
+            summary: pending.summary,
+          });
+          try {
+            liveSession?.sendRealtimeInput({
+              text: `[Sistema]: O usuário confirmou pelo botão na tela a ação "${pending.summary}". Ela já foi executada com sucesso. Informe brevemente em voz alta que foi concluída.`,
+            });
+          } catch {}
+        } else {
+          sendClient({
+            type: "confirmation_cleared",
+            confirmationId: pending.id,
+          });
+          try {
+            liveSession?.sendRealtimeInput({
+              text: `[Sistema]: O usuário cancelou a ação "${pending.summary}". Confirme brevemente que nada foi alterado.`,
+            });
+          } catch {}
+        }
+      }
+    });
+  });
+}

@@ -17,6 +17,7 @@ import { GestorIATab } from './components/GestorIATab';
 import { EletroflowLogo } from './components/EletroflowLogo';
 import { AppUser, AccessLog } from './types';
 import { deduplicateTransactions, isFinancingTransaction, isMaintenanceTransaction } from './utils/transactions';
+import { getEffectiveWeeklyRate, getRentalDiscountSummary } from './utils/rentalDiscount';
 import {
   LayoutDashboard,
   FileSpreadsheet,
@@ -2408,7 +2409,13 @@ export default function App() {
       </header>
 
       {/* Primary Area Container for Tabs rendering */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
+      <main
+        className={
+          activeTab === 'ai-manager'
+            ? 'flex-1 w-full mx-auto px-2 sm:px-4 lg:px-6 py-4 sm:py-6 space-y-6 overflow-x-clip'
+            : 'flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 space-y-6'
+        }
+      >
         
         {activeTab === 'dashboard' && (
           <div className="space-y-6 animate-fade-in">
@@ -2540,7 +2547,9 @@ export default function App() {
                           onChange={(e) => {
                             setQuickRentPaymentContractId(e.target.value);
                             const found = rentals.find(r => r.id === e.target.value);
-                            if (found) setQuickRentPaymentValue(found.weeklyRate);
+                            if (found) {
+                              setQuickRentPaymentValue(getEffectiveWeeklyRate(found, getBrasiliaDateStr()));
+                            }
                           }}
                           className="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-xs bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-brand-500"
                         >
@@ -2549,13 +2558,45 @@ export default function App() {
                             .filter(r => r.status === 'active' && !r.isDeleted)
                             .map(r => {
                               const v = vehicles.find(item => item.id === r.vehicleId);
+                              const ds = getRentalDiscountSummary(r, getBrasiliaDateStr());
+                              const discLabel = ds.state === 'active' ? ` (-R$ ${ds.discountAmount})` : '';
                               return (
                                 <option key={r.id} value={r.id}>
-                                  {r.tenantName} - {v?.brandModel || 'Carro'}
+                                  {r.tenantName} - {v?.brandModel || 'Carro'}{discLabel}
                                 </option>
                               );
                             })}
                         </select>
+                        {(() => {
+                          const selectedQuickRental = rentals.find(r => r.id === quickRentPaymentContractId);
+                          if (!selectedQuickRental) return null;
+                          const ds = getRentalDiscountSummary(selectedQuickRental, getBrasiliaDateStr());
+                          if (!ds.hasDiscount) return null;
+                          const fmtDate = (ymd?: string) => {
+                            if (!ymd) return '';
+                            const [y, m, d] = ymd.split('-');
+                            return `${d}/${m}/${y}`;
+                          };
+                          if (ds.state === 'active') {
+                            return (
+                              <p className="text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-100 rounded-md px-2 py-1 mt-1.5 font-medium">
+                                Desconto fidelidade ativo: tarifa cheia R$ {ds.baseRate.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} − R$ {ds.discountAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} = <strong>R$ {ds.effectiveRate.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</strong>
+                              </p>
+                            );
+                          }
+                          if (ds.state === 'scheduled') {
+                            return (
+                              <p className="text-[10px] text-sky-700 bg-sky-50 border border-sky-100 rounded-md px-2 py-1 mt-1.5 font-medium">
+                                Desconto de R$ {ds.discountAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} agendado para iniciar em {fmtDate(ds.appliedAt)} (hoje: tarifa cheia).
+                              </p>
+                            );
+                          }
+                          return (
+                            <p className="text-[10px] text-amber-700 bg-amber-50 border border-amber-100 rounded-md px-2 py-1 mt-1.5 font-medium">
+                              Desconto de R$ {ds.discountAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} suspenso{ds.resumeDate ? ` até ${fmtDate(ds.resumeDate)}` : ' (retomada manual)'} — cobrando tarifa cheia.
+                            </p>
+                          );
+                        })()}
                       </div>
 
                       <div className="flex gap-2">

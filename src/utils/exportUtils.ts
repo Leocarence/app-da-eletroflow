@@ -1,5 +1,6 @@
 import { Vehicle, Rental, Transaction } from '../types';
 import { getWeekdayLabel } from './dateUtils';
+import { getRentalDiscountSummary } from './rentalDiscount';
 
 /**
  * Formats a number to Brazilian currency string (e.g. "R$ 1.250,00")
@@ -58,7 +59,17 @@ export function exportContractCSV(
   csv += `Contrato ID;${rental.id}\n`;
   csv += `Status do Contrato;${rental.status === 'active' ? 'Ativo' : 'Encerrado'}\n`;
   csv += `Período Inicial;De ${formatDateBRL(rental.startDate)} a ${formatDateBRL(rental.endDate)}\n`;
-  csv += `Taxa Semanal;${formatBRL(rental.weeklyRate)}\n`;
+  const discountSummary = getRentalDiscountSummary(rental);
+  const discountStatusLabel =
+    discountSummary.state === 'none' ? 'Sem desconto' :
+    discountSummary.state === 'active' ? `Ativo (-${formatBRL(discountSummary.discountAmount)}/sem desde ${formatDateBRL(discountSummary.appliedAt || '')})` :
+    discountSummary.state === 'scheduled' ? `Agendado (-${formatBRL(discountSummary.discountAmount)}/sem a partir de ${formatDateBRL(discountSummary.appliedAt || '')})` :
+    discountSummary.state === 'suspended_scheduled' ? `Suspenso (-${formatBRL(discountSummary.discountAmount)}/sem, retomada em ${formatDateBRL(discountSummary.resumeDate || '')})` :
+    `Suspenso manualmente (-${formatBRL(discountSummary.discountAmount)}/sem)`;
+
+  csv += `Taxa Semanal Contratual (Cheia);${formatBRL(rental.weeklyRate)}\n`;
+  csv += `Desconto de Fidelidade;${discountStatusLabel}\n`;
+  csv += `Taxa Semanal Efetiva Hoje;${formatBRL(discountSummary.effectiveRate)}\n`;
   csv += `Dia do Repasse Semanal;Toda ${getWeekdayLabel(rental.paymentDayOfWeek, rental.startDate)}\n`;
   csv += `Caução Contratual;${formatBRL(rental.depositValue)}\n`;
   csv += `Veículo;${brandModel} (Placa: ${plate})\n`;
@@ -147,11 +158,17 @@ export function exportVehicleCSV(
   // Rentals history
   const associatedRentals = rentals.filter(r => r.vehicleId === vehicle.id && !r.isDeleted);
   csv += 'HISTÓRICO DE CONTRATOS DE LOCAÇÃO\n';
-  csv += 'Locatário;Status;Início;Vencimento/Fim;Taxa Semanal;Caução\n';
+  csv += 'Locatário;Status;Início;Vencimento/Fim;Taxa Semanal Cheia;Desconto;Taxa Efetiva;Caução\n';
   
   if (associatedRentals.length > 0) {
     associatedRentals.forEach(r => {
-      csv += `${r.tenantName};${r.status === 'active' ? 'Ativo' : 'Encerrado'};${formatDateBRL(r.startDate)};${formatDateBRL(r.endDate)};${formatBRL(r.weeklyRate)};${formatBRL(r.depositValue)}\n`;
+      const ds = getRentalDiscountSummary(r);
+      const discText =
+        ds.state === 'none' ? '—' :
+        ds.state === 'active' ? `-${formatBRL(ds.discountAmount)} (Ativo)` :
+        ds.state === 'scheduled' ? `-${formatBRL(ds.discountAmount)} (Agendado ${formatDateBRL(ds.appliedAt || '')})` :
+        `-${formatBRL(ds.discountAmount)} (Suspenso)`;
+      csv += `${r.tenantName};${r.status === 'active' ? 'Ativo' : 'Encerrado'};${formatDateBRL(r.startDate)};${formatDateBRL(r.endDate)};${formatBRL(r.weeklyRate)};${discText};${formatBRL(ds.effectiveRate)};${formatBRL(r.depositValue)}\n`;
     });
   } else {
     csv += 'Sem contratos registrados para este veículo.\n';

@@ -24,6 +24,27 @@ export interface Vehicle {
   mileageHistory?: MileageHistoryEntry[];
 }
 
+export interface RentalDiscountEvent {
+  id: string;
+  type: 'applied' | 'updated' | 'suspended' | 'resumed' | 'removed';
+  date: string; // YYYY-MM-DD (data do registro da ação)
+  amount: number;
+  effectiveFrom?: string; // YYYY-MM-DD (quando começa a valer)
+  resumeDate?: string; // YYYY-MM-DD (retomada programada opcional)
+  reason?: string;
+  performedBy?: string;
+}
+
+export interface RentalDiscount {
+  amount: number; // Valor do desconto semanal em R$ (ex: 50 ou 100)
+  status: 'active' | 'suspended';
+  appliedAt: string; // YYYY-MM-DD (data a partir da qual o desconto incide)
+  suspendedAt?: string; // YYYY-MM-DD (data em que foi suspenso manualmente)
+  resumeDate?: string; // YYYY-MM-DD (opcional: data programada para retomada automática)
+  reason?: string;
+  history?: RentalDiscountEvent[];
+}
+
 export interface Rental {
   id: string;
   vehicleId: string;
@@ -31,12 +52,13 @@ export interface Rental {
   phone?: string;
   startDate: string; // YYYY-MM-DD
   endDate: string; // YYYY-MM-DD
-  weeklyRate: number;
+  weeklyRate: number; // Valor semanal cheio (tarifa base contratual)
   depositValue: number;
   status: 'active' | 'completed';
   isDeleted?: boolean;
   semanaAdiantada?: boolean;
   paymentDayOfWeek?: number; // 0=Domingo, 1=Segunda, 2=Terça, 3=Quarta, 4=Quinta, 5=Sexta, 6=Sábado
+  discount?: RentalDiscount;
 }
 
 export interface Transaction {

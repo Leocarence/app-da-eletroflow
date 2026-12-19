@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { exportVehicleCSV } from '../utils/exportUtils';
 import { isMaintenanceTransaction, isOccasionalAcquisitionTransaction } from '../utils/transactions';
+import { getEffectiveWeeklyRate, getRentalDiscountSummary } from '../utils/rentalDiscount';
 
 interface VehiclesTabProps {
   vehicles: Vehicle[];
@@ -971,9 +972,40 @@ export default function VehiclesTab({
                   </div>
 
                   <div className="space-y-2.5 text-xs">
-                    <div className="flex justify-between py-1 border-b border-slate-50">
+                    <div className="flex justify-between items-center py-1 border-b border-slate-50">
                       <span className="text-slate-400">Taxa do Contrato:</span>
-                      <span className="font-bold text-slate-700 font-mono">{formatCurrency(activeRent.weeklyRate)}/sem</span>
+                      {(() => {
+                        const ds = getRentalDiscountSummary(activeRent);
+                        if (ds.state === 'active') {
+                          return (
+                            <span className="flex items-center gap-1.5">
+                              <span className="text-[10px] text-slate-400 line-through font-mono">{formatCurrency(ds.baseRate)}</span>
+                              <span className="font-bold text-emerald-600 font-mono">{formatCurrency(ds.effectiveRate)}/sem</span>
+                            </span>
+                          );
+                        }
+                        if (ds.state === 'scheduled') {
+                          return (
+                            <span className="flex items-center gap-1.5">
+                              <span className="font-bold text-slate-700 font-mono">{formatCurrency(ds.baseRate)}/sem</span>
+                              <span className="text-[9px] font-bold bg-sky-50 text-sky-700 border border-sky-200 px-1 rounded">
+                                Desc. agendado
+                              </span>
+                            </span>
+                          );
+                        }
+                        if (ds.state === 'suspended_manual' || ds.state === 'suspended_scheduled') {
+                          return (
+                            <span className="flex items-center gap-1.5">
+                              <span className="font-bold text-slate-700 font-mono">{formatCurrency(ds.baseRate)}/sem</span>
+                              <span className="text-[9px] font-bold bg-amber-50 text-amber-700 border border-amber-200 px-1 rounded">
+                                Desc. suspenso
+                              </span>
+                            </span>
+                          );
+                        }
+                        return <span className="font-bold text-slate-700 font-mono">{formatCurrency(activeRent.weeklyRate)}/sem</span>;
+                      })()}
                     </div>
                     <div className="flex justify-between py-1 border-b border-slate-50">
                       <span className="text-slate-400">Caução Retido:</span>
@@ -1436,9 +1468,12 @@ export default function VehiclesTab({
           const effectiveMonthlyFixedCost = monthlyFixedInstallments > 0
             ? monthlyFixedInstallments
             : ((totalFinancingAll + totalOtherCostsAll) / monthsDivisor);
-          const weeklyRateRef = activeRent?.weeklyRate || selectedVehicle.weeklyRate || 650;
-          const estimatedIdleCost = (vacancyMetrics.vacantDays / 7) * weeklyRateRef;
-          const breakEvenWeeksPerMonth = weeklyRateRef > 0 ? (effectiveMonthlyFixedCost / weeklyRateRef) : 0;
+          const baseWeeklyRateRef = selectedVehicle.weeklyRate || activeRent?.weeklyRate || 650;
+          const effectiveWeeklyRateRef = activeRent
+            ? getEffectiveWeeklyRate(activeRent, undefined, selectedVehicle.weeklyRate || 650)
+            : (selectedVehicle.weeklyRate || 650);
+          const estimatedIdleCost = (vacancyMetrics.vacantDays / 7) * baseWeeklyRateRef;
+          const breakEvenWeeksPerMonth = effectiveWeeklyRateRef > 0 ? (effectiveMonthlyFixedCost / effectiveWeeklyRateRef) : 0;
 
           // Helper to commit KM measurement (both quick bar and monthly row)
           const handleCommitMonthlyKm = (mStr: string, rawVal: string) => {
@@ -1602,7 +1637,7 @@ export default function VehiclesTab({
                       : '0,0 sem. (Sem Custo Fixo)'}
                   </div>
                   <span className="text-[10px] text-slate-500 mt-1 block">
-                    Custo fixo est.: {formatCurrency(effectiveMonthlyFixedCost)}/mês (ref. {formatCurrency(weeklyRateRef)}/sem)
+                    Custo fixo est.: {formatCurrency(effectiveMonthlyFixedCost)}/mês (ref. {formatCurrency(effectiveWeeklyRateRef)}/sem)
                   </span>
                 </div>
               </div>

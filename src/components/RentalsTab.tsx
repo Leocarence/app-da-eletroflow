@@ -1,13 +1,18 @@
 import React, { useState } from 'react';
-import { Vehicle, Rental, Transaction, InterestedLead } from '../types';
+import { Vehicle, Rental, Transaction, InterestedLead, RentalDiscount, RentalDiscountEvent } from '../types';
 import { getBrasiliaDateStr, toLocalDateStr } from '../utils/dateUtils';
 import { formatPhoneNumber } from '../utils/phoneUtils';
+import {
+  getDefaultDiscountStartAfterNextBilling,
+  getRentalDiscountSummary,
+  getBrasiliaTodayYmd
+} from '../utils/rentalDiscount';
 import { 
   Plus, Car, User, Key, CheckCircle, AlertTriangle, Calendar, 
   DollarSign, X, ShieldCheck, Heart, UserCheck, CalendarDays, 
   Trash2, ArrowLeft, History, TrendingUp, HelpCircle, PhoneCall,
   Edit3, Users, Info, Table, ChevronDown, ChevronUp, FileCheck,
-  Eye, EyeOff, Download, Milestone
+  Eye, EyeOff, Download, Milestone, Tag, PauseCircle, PlayCircle
 } from 'lucide-react';
 import { exportContractCSV } from '../utils/exportUtils';
 
@@ -110,6 +115,162 @@ export default function RentalsTab({
   const [editRentStatus, setEditRentStatus] = useState<'active' | 'completed'>('active');
   const [editRentMinimumTermDays, setEditRentMinimumTermDays] = useState<number>(90);
   const [editRentPaymentDayOfWeek, setEditRentPaymentDayOfWeek] = useState<number>(1);
+
+  // Loyalty Discount states
+  const [showDiscountModal, setShowDiscountModal] = useState(false);
+  const [discountAmountInput, setDiscountAmountInput] = useState<number | ''>(50);
+  const [discountAppliedAtInput, setDiscountAppliedAtInput] = useState('');
+  const [discountReasonInput, setDiscountReasonInput] = useState('Fidelidade');
+  const [discountFormError, setDiscountFormError] = useState('');
+  const [discountBillingHint, setDiscountBillingHint] = useState<{
+    nextBillingDate: string;
+    effectiveFromDate: string;
+    firstDiscountedBillingDate: string;
+  } | null>(null);
+
+  const [showSuspendDiscountModal, setShowSuspendDiscountModal] = useState(false);
+  const [suspendReasonInput, setSuspendReasonInput] = useState('Atraso no pagamento semanal');
+  const [suspendResumeMode, setSuspendResumeMode] = useState<'manual' | 'scheduled'>('manual');
+  const [suspendResumeDateInput, setSuspendResumeDateInput] = useState('');
+  const [suspendFormError, setSuspendFormError] = useState('');
+  const [confirmRemoveDiscount, setConfirmRemoveDiscount] = useState(false);
+  const [showDiscountHistory, setShowDiscountHistory] = useState(false);
+
+  const formatBrDate = (ymd?: string) => {
+    if (!ymd) return '—';
+    const [y, m, d] = ymd.split('-');
+    return y && m && d ? `${d}/${m}/${y}` : ymd;
+  };
+
+  const addDaysToYmd = (ymd: string, days: number) => {
+    const dt = new Date(`${ymd}T12:00:00Z`);
+    if (isNaN(dt.getTime())) return ymd;
+    dt.setUTCDate(dt.getUTCDate() + days);
+    return dt.toISOString().slice(0, 10);
+  };
+
+  const openApplyDiscountModal = (r: Rental) => {
+    const today = getBrasiliaTodayYmd();
+    const hint = getDefaultDiscountStartAfterNextBilling(r, today, transactions);
+    setDiscountBillingHint(hint);
+    setDiscountFormError('');
+    if (r.discount && r.discount.amount > 0) {
+      setDiscountAmountInput(r.discount.amount);
+      setDiscountAppliedAtInput(r.discount.appliedAt || hint.effectiveFromDate);
+      setDiscountReasonInput(r.discount.reason || 'Fidelidade');
+    } else {
+      setDiscountAmountInput(50);
+      setDiscountAppliedAtInput(hint.effectiveFromDate);
+      setDiscountReasonInput('Fidelidade');
+    }
+    setShowDiscountModal(true);
+  };
+
+  const submitApplyDiscount = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRental) return;
+    const numericAmount = Number(discountAmountInput);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      setDiscountFormError('Informe um valor de desconto maior que zero.');
+      return;
+    }
+    if (numericAmount >= selectedRental.weeklyRate) {
+      setDiscountFormError(`O desconto deve ser menor que a tarifa cheia (${formatCurrency(selectedRental.weeklyRate)}).`);
+      return;
+    }
+    const today = getBrasiliaTodayYmd();
+    const effectiveFrom = discountAppliedAtInput || today;
+    const existingHistory = selectedRental.discount?.history || [];
+    const isUpdate = Boolean(selectedRental.discount && selectedRental.discount.amount > 0);
+    const event: RentalDiscountEvent = {
+      id: `disc_${Date.now()}`,
+      type: isUpdate ? 'updated' : 'applied',
+      date: today,
+      amount: numericAmount,
+      effectiveFrom,
+      reason: discountReasonInput.trim() || 'Fidelidade',
+      performedBy: currentUser?.name || currentUser?.username || 'Gestor',
+    };
+    const nextDiscount: RentalDiscount = {
+      amount: numericAmount,
+      status: 'active',
+      appliedAt: effectiveFrom,
+      reason: discountReasonInput.trim() || 'Fidelidade',
+      history: [...existingHistory, event],
+    };
+    onUpdateRental(selectedRental.id, { discount: nextDiscount });
+    setShowDiscountModal(false);
+    setConfirmRemoveDiscount(false);
+  };
+
+  const openSuspendDiscountModal = (r: Rental) => {
+    const today = getBrasiliaTodayYmd();
+    setSuspendFormError('');
+    setSuspendReasonInput('Atraso no pagamento semanal');
+    setSuspendResumeMode('manual');
+    setSuspendResumeDateInput(addDaysToYmd(today, 14));
+    setShowSuspendDiscountModal(true);
+  };
+
+  const submitSuspendDiscount = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRental || !selectedRental.discount) return;
+    const today = getBrasiliaTodayYmd();
+    if (suspendResumeMode === 'scheduled') {
+      if (!suspendResumeDateInput || suspendResumeDateInput <= today) {
+        setSuspendFormError('Escolha uma data futura para a retomada programada.');
+        return;
+      }
+    }
+    const resumeDate = suspendResumeMode === 'scheduled' ? suspendResumeDateInput : undefined;
+    const event: RentalDiscountEvent = {
+      id: `disc_${Date.now()}`,
+      type: 'suspended',
+      date: today,
+      amount: selectedRental.discount.amount,
+      resumeDate,
+      reason: suspendReasonInput.trim() || 'Suspensão manual',
+      performedBy: currentUser?.name || currentUser?.username || 'Gestor',
+    };
+    const nextDiscount: RentalDiscount = {
+      ...selectedRental.discount,
+      status: 'suspended',
+      suspendedAt: today,
+      resumeDate,
+      history: [...(selectedRental.discount.history || []), event],
+    };
+    onUpdateRental(selectedRental.id, { discount: nextDiscount });
+    setShowSuspendDiscountModal(false);
+    setConfirmRemoveDiscount(false);
+  };
+
+  const handleResumeDiscountNow = (r: Rental) => {
+    if (!r.discount) return;
+    const today = getBrasiliaTodayYmd();
+    const event: RentalDiscountEvent = {
+      id: `disc_${Date.now()}`,
+      type: 'resumed',
+      date: today,
+      amount: r.discount.amount,
+      effectiveFrom: today,
+      reason: 'Retomada manual do desconto',
+      performedBy: currentUser?.name || currentUser?.username || 'Gestor',
+    };
+    const nextDiscount: RentalDiscount = {
+      ...r.discount,
+      status: 'active',
+      suspendedAt: undefined,
+      resumeDate: undefined,
+      history: [...(r.discount.history || []), event],
+    };
+    onUpdateRental(r.id, { discount: nextDiscount });
+    setConfirmRemoveDiscount(false);
+  };
+
+  const handleRemoveDiscount = (r: Rental) => {
+    onUpdateRental(r.id, { discount: undefined });
+    setConfirmRemoveDiscount(false);
+  };
 
   const openEditRentalModal = (r: Rental) => {
     setEditRentId(r.id);
@@ -413,6 +574,8 @@ export default function RentalsTab({
 
     const startObj = new Date(selectedRental.startDate + 'T00:00:00');
     const initialTermDays = Math.round((endDateObj.getTime() - startObj.getTime()) / (1000 * 3600 * 24));
+    const discountSummary = getRentalDiscountSummary(selectedRental);
+    const paidRentTransactionsCount = relativeTransactions.filter(t => t.type === 'receita').length;
 
     return (
       <div className="space-y-6 animate-fade-in">
@@ -600,9 +763,22 @@ export default function RentalsTab({
                       <span className="text-slate-400">Placa:</span>
                       <span className="font-mono font-bold text-slate-800">{vehicle.plate}</span>
                     </div>
-                    <div className="flex justify-between">
+                    <div className="flex justify-between items-center">
                       <span className="text-slate-400">Aluguel Semanal:</span>
-                      <span className="font-semibold text-slate-800 font-mono">{formatCurrency(selectedRental.weeklyRate)}</span>
+                      <div className="text-right">
+                        {discountSummary.state === 'active' ? (
+                          <div className="flex items-center justify-end gap-1.5">
+                            <span className="text-[10px] text-slate-400 line-through font-mono">
+                              {formatCurrency(discountSummary.baseRate)}
+                            </span>
+                            <span className="font-bold text-emerald-600 font-mono">
+                              {formatCurrency(discountSummary.effectiveRate)}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="font-semibold text-slate-800 font-mono">{formatCurrency(selectedRental.weeklyRate)}</span>
+                        )}
+                      </div>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-400">Caução Contratual:</span>
@@ -670,6 +846,230 @@ export default function RentalsTab({
 
           {/* Ledger History details */}
           <div className="lg:col-span-8 space-y-6 flex flex-col justify-between">
+            {/* LOYALTY DISCOUNT MANAGEMENT CARD */}
+            <div className="bg-white rounded-2xl border border-slate-100 p-5 shadow-premium space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <div className="p-2 rounded-xl bg-emerald-50 text-emerald-600 border border-emerald-100">
+                    <Tag className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-display font-semibold text-slate-800 text-base">
+                        Desconto de Fidelidade
+                      </h3>
+                      {discountSummary.state === 'none' && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-500">
+                          Tarifa Cheia
+                        </span>
+                      )}
+                      {discountSummary.state === 'active' && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          Ativo (-{formatCurrency(discountSummary.discountAmount)}/sem)
+                        </span>
+                      )}
+                      {discountSummary.state === 'scheduled' && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200">
+                          Agendado p/ {formatBrDate(discountSummary.appliedAt)} (-{formatCurrency(discountSummary.discountAmount)}/sem)
+                        </span>
+                      )}
+                      {discountSummary.state === 'suspended_manual' && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                          Suspenso (Retomada Manual)
+                        </span>
+                      )}
+                      {discountSummary.state === 'suspended_scheduled' && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                          Suspenso até {formatBrDate(discountSummary.resumeDate)}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Preserva o valor contratual original e ajusta automaticamente cobranças e projeções futuras.
+                    </p>
+                  </div>
+                </div>
+
+                {!isSocio && selectedRental.status === 'active' && (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {!discountSummary.hasDiscount ? (
+                      <button
+                        type="button"
+                        onClick={() => openApplyDiscountModal(selectedRental)}
+                        className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2 rounded-lg text-xs font-semibold transition-all shadow-xs cursor-pointer"
+                      >
+                        <Tag className="h-3.5 w-3.5" />
+                        Aplicar Desconto
+                      </button>
+                    ) : (
+                      <>
+                        {(discountSummary.state === 'active' || discountSummary.state === 'scheduled') && (
+                          <button
+                            type="button"
+                            onClick={() => openSuspendDiscountModal(selectedRental)}
+                            className="flex items-center gap-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer"
+                          >
+                            <PauseCircle className="h-3.5 w-3.5" />
+                            Suspender Desconto
+                          </button>
+                        )}
+                        {(discountSummary.state === 'suspended_manual' || discountSummary.state === 'suspended_scheduled') && (
+                          <button
+                            type="button"
+                            onClick={() => handleResumeDiscountNow(selectedRental)}
+                            className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold transition-all shadow-xs cursor-pointer"
+                          >
+                            <PlayCircle className="h-3.5 w-3.5" />
+                            Retomar Desconto
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openApplyDiscountModal(selectedRental)}
+                          className="flex items-center gap-1 border border-slate-200 hover:bg-slate-50 text-slate-600 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                          Alterar
+                        </button>
+                        {!confirmRemoveDiscount ? (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRemoveDiscount(true)}
+                            className="flex items-center gap-1 border border-rose-200 hover:bg-rose-50 text-rose-500 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer"
+                            title="Remover desconto permanentemente"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-1.5 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded-lg">
+                            <span className="text-[11px] font-semibold text-rose-700">Remover?</span>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveDiscount(selectedRental)}
+                              className="text-[11px] font-bold bg-rose-600 text-white px-2 py-0.5 rounded hover:bg-rose-700 cursor-pointer"
+                            >
+                              Sim
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRemoveDiscount(false)}
+                              className="text-[11px] font-semibold text-slate-500 hover:text-slate-700 px-1 cursor-pointer"
+                            >
+                              Não
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {discountSummary.hasDiscount ? (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                      <span className="text-[10px] font-bold uppercase text-slate-400 block">Tarifa Contratual Cheia</span>
+                      <span className="text-sm font-bold font-mono text-slate-700 mt-0.5 block">
+                        {formatCurrency(discountSummary.baseRate)}/sem
+                      </span>
+                    </div>
+                    <div className="bg-emerald-50/60 rounded-xl p-3 border border-emerald-100">
+                      <span className="text-[10px] font-bold uppercase text-emerald-600 block">Desconto Configurado</span>
+                      <span className="text-sm font-bold font-mono text-emerald-700 mt-0.5 block">
+                        - {formatCurrency(discountSummary.discountAmount)}/sem
+                      </span>
+                      {discountSummary.reason && (
+                        <span className="text-[10px] text-slate-500 block mt-0.5 truncate" title={discountSummary.reason}>
+                          Motivo: {discountSummary.reason}
+                        </span>
+                      )}
+                    </div>
+                    <div className="bg-indigo-50/60 rounded-xl p-3 border border-indigo-100">
+                      <span className="text-[10px] font-bold uppercase text-indigo-600 block">Valor Efetivo Hoje</span>
+                      <span className="text-sm font-bold font-mono text-indigo-700 mt-0.5 block">
+                        {formatCurrency(discountSummary.effectiveRate)}/sem
+                      </span>
+                      <span className="text-[10px] text-slate-500 block mt-0.5">
+                        {discountSummary.state === 'active' && `Vigente desde ${formatBrDate(discountSummary.appliedAt)}`}
+                        {discountSummary.state === 'scheduled' && `Entra em vigor em ${formatBrDate(discountSummary.appliedAt)}`}
+                        {discountSummary.state === 'suspended_manual' && `Suspenso em ${formatBrDate(discountSummary.suspendedAt)}`}
+                        {discountSummary.state === 'suspended_scheduled' && `Retoma em ${formatBrDate(discountSummary.resumeDate)}`}
+                      </span>
+                    </div>
+                  </div>
+
+                  {selectedRental.discount?.history && selectedRental.discount.history.length > 0 && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowDiscountHistory(prev => !prev)}
+                        className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 hover:text-slate-700 cursor-pointer"
+                      >
+                        <History className="h-3.5 w-3.5" />
+                        <span>Histórico de descontos ({selectedRental.discount.history.length})</span>
+                        {showDiscountHistory ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                      </button>
+
+                      {showDiscountHistory && (
+                        <div className="mt-2 space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                          {[...selectedRental.discount.history].reverse().map((ev) => {
+                            const label =
+                              ev.type === 'applied' ? 'Desconto aplicado' :
+                              ev.type === 'updated' ? 'Desconto alterado' :
+                              ev.type === 'suspended' ? 'Desconto suspenso' :
+                              ev.type === 'resumed' ? 'Desconto retomado' : 'Desconto removido';
+                            const badgeCls =
+                              ev.type === 'suspended' ? 'bg-amber-50 text-amber-700 border-amber-200' :
+                              ev.type === 'removed' ? 'bg-rose-50 text-rose-700 border-rose-200' :
+                              'bg-emerald-50 text-emerald-700 border-emerald-200';
+                            return (
+                              <div key={ev.id} className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-50 border border-slate-100 text-[11px]">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${badgeCls}`}>
+                                      {label}
+                                    </span>
+                                    <span className="font-mono font-bold text-slate-700">
+                                      -{formatCurrency(ev.amount)}
+                                    </span>
+                                    {ev.effectiveFrom && ev.type !== 'suspended' && (
+                                      <span className="text-[10px] text-slate-500">
+                                        (vigência: {formatBrDate(ev.effectiveFrom)})
+                                      </span>
+                                    )}
+                                    {ev.resumeDate && ev.type === 'suspended' && (
+                                      <span className="text-[10px] text-amber-700 font-medium">
+                                        (retomada prog.: {formatBrDate(ev.resumeDate)})
+                                      </span>
+                                    )}
+                                  </div>
+                                  {ev.reason && (
+                                    <span className="text-[10px] text-slate-500 block mt-0.5 truncate">
+                                      {ev.reason}{ev.performedBy ? ` • por ${ev.performedBy}` : ''}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="font-mono text-[10px] text-slate-400 flex-shrink-0">
+                                  {formatBrDate(ev.date)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex items-center justify-between bg-slate-50/70 rounded-xl px-4 py-3 border border-slate-100 text-xs text-slate-500">
+                  <span>
+                    Nenhum desconto ativo. O motorista está pagando a tarifa cheia de <strong className="font-mono text-slate-700">{formatCurrency(selectedRental.weeklyRate)}/semana</strong>.
+                  </span>
+                </div>
+              )}
+            </div>
+
             <div className="bg-white rounded-2xl border border-slate-100 p-5 shadow-premium flex-1 space-y-4">
               <h3 className="font-display font-semibold text-slate-800 text-base flex items-center gap-2">
                 <History className="h-4.5 w-4.5 text-slate-500" />
@@ -681,7 +1081,7 @@ export default function RentalsTab({
                 <div className="bg-emerald-50/50 p-4 rounded-xl border border-emerald-100/35">
                   <span className="text-[10px] text-emerald-600 font-bold block mb-1 uppercase">Receitas de Aluguel</span>
                   <span className="text-lg font-bold font-mono text-emerald-600">{formatCurrency(rentReceived)}</span>
-                  <span className="text-[10px] text-slate-400 block mt-1">Estima: {selectedRental.weeklyRate > 0 ? Math.round(rentReceived / selectedRental.weeklyRate) : 0} semanas pagas</span>
+                  <span className="text-[10px] text-slate-400 block mt-1">{paidRentTransactionsCount} {paidRentTransactionsCount === 1 ? 'repasse registrado' : 'repasses registrados'}</span>
                 </div>
                 
                 <div className="bg-rose-50/50 p-4 rounded-xl border border-rose-100/35">
@@ -744,6 +1144,277 @@ export default function RentalsTab({
             </div>
           </div>
         </div>
+
+        {/* MODAL: APPLY / EDIT LOYALTY DISCOUNT */}
+        {showDiscountModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 animate-fade-in">
+            <div className="bg-white rounded-2xl w-full max-w-md p-6 shadow-premium-lg border border-slate-100">
+              <div className="flex justify-between items-center mb-4">
+                <h3 className="font-display font-bold text-slate-800 text-lg flex items-center gap-2">
+                  <Tag className="h-5 w-5 text-emerald-600" />
+                  {selectedRental.discount ? 'Alterar Desconto Semanal' : 'Aplicar Desconto Semanal'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShowDiscountModal(false)}
+                  className="p-1 hover:bg-slate-100 rounded-lg text-slate-400 hover:text-slate-600 transition-all cursor-pointer"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <form onSubmit={submitApplyDiscount} className="space-y-4">
+                <div className="bg-slate-50 rounded-xl p-3 border border-slate-100 flex items-center justify-between text-xs">
+                  <div>
+                    <span className="text-[10px] text-slate-400 uppercase font-bold block">Tarifa Contratual Cheia</span>
+                    <span className="font-mono font-bold text-slate-700">{formatCurrency(selectedRental.weeklyRate)}/sem</span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] text-emerald-600 uppercase font-bold block">Novo Valor c/ Desconto</span>
+                    <span className="font-mono font-bold text-emerald-700 text-sm">
+                      {formatCurrency(Math.max(0, selectedRental.weeklyRate - (Number(discountAmountInput) || 0)))}/sem
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
+                    Valor do Desconto Semanal (R$)
+                  </label>
+                  <div className="flex items-center gap-2 mb-2">
+                    <button
+                      type="button"
+                      onClick={() => { setDiscountAmountInput(50); setDiscountFormError(''); }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                        Number(discountAmountInput) === 50
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50'
+                      }`}
+                    >
+                      - R$ 50
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setDiscountAmountInput(100); setDiscountFormError(''); }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                        Number(discountAmountInput) === 100
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50'
+                      }`}
+                    >
+                      - R$ 100
+                    </button>
+                    <input
+                      type="number"
+                      min={1}
+                      step="any"
+                      required
+                      placeholder="Outro valor..."
+                      value={discountAmountInput}
+                      onChange={(e) => {
+                        setDiscountAmountInput(e.target.value === '' ? '' : Number(e.target.value));
+                        setDiscountFormError('');
+                      }}
+                      className="flex-1 px-3 py-1.5 border border-slate-200 rounded-lg text-xs font-mono font-bold text-slate-800 bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="bg-sky-50/70 rounded-xl p-3.5 border border-sky-100 space-y-2">
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Início da Vigência do Desconto
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={discountAppliedAtInput}
+                    onChange={(e) => setDiscountAppliedAtInput(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800 bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                  />
+                  {discountBillingHint && (
+                    <p className="text-[10px] text-sky-800 leading-relaxed">
+                      Padrão sugerido: imediatamente após a próxima cobrança em{' '}
+                      <strong className="font-mono">{formatBrDate(discountBillingHint.nextBillingDate)}</strong> (tarifa cheia).
+                      O desconto passa a incidir na cobrança de{' '}
+                      <strong className="font-mono">{formatBrDate(discountBillingHint.firstDiscountedBillingDate)}</strong>.
+                    </p>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Motivo / Observação (Opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={discountReasonInput}
+                    onChange={(e) => setDiscountReasonInput(e.target.value)}
+                    placeholder="Ex: Fidelidade 6 meses"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-800 bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                  />
+                </div>
+
+                {discountFormError && (
+                  <p className="text-xs font-semibold text-rose-600 bg-rose-50 border border-rose-100 rounded-lg px-3 py-2">
+                    {discountFormError}
+                  </p>
+                )}
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setShowDiscountModal(false)}
+                    className="px-4 py-2 text-xs font-semibold text-slate-500 hover:bg-slate-100 rounded-lg transition-all cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow-xs transition-all cursor-pointer"
+                  >
+                    Salvar Desconto
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* MODAL: SUSPEND DISCOUNT (ALWAYS MANUAL, WITH MANUAL OR SCHEDULED RESUME) */}
+        {showSuspendDiscountModal && selectedRental.discount && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 animate-fade-in">
+            <div className="bg-white rounded-2xl w-full max-w-md p-6 shadow-premium-lg border border-slate-100">
+              <div className="flex justify-between items-center mb-4">
+                <h3 className="font-display font-bold text-slate-800 text-lg flex items-center gap-2">
+                  <PauseCircle className="h-5 w-5 text-amber-500" />
+                  Suspender Desconto
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShowSuspendDiscountModal(false)}
+                  className="p-1 hover:bg-slate-100 rounded-lg text-slate-400 hover:text-slate-600 transition-all cursor-pointer"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <form onSubmit={submitSuspendDiscount} className="space-y-4">
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Enquanto suspenso, o contrato volta automaticamente à tarifa cheia de{' '}
+                  <strong className="font-mono text-slate-800">{formatCurrency(selectedRental.weeklyRate)}/sem</strong>{' '}
+                  (desconto de <strong className="font-mono">{formatCurrency(selectedRental.discount.amount)}</strong> pausado).
+                </p>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Motivo da Suspensão
+                  </label>
+                  <input
+                    type="text"
+                    value={suspendReasonInput}
+                    onChange={(e) => setSuspendReasonInput(e.target.value)}
+                    placeholder="Ex: Atraso no pagamento semanal"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-800 bg-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Como deseja retomar este desconto?
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => { setSuspendResumeMode('manual'); setSuspendFormError(''); }}
+                      className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                        suspendResumeMode === 'manual'
+                          ? 'bg-amber-50 border-amber-400 text-amber-900'
+                          : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span className="text-xs font-bold block">Retomada Manual</span>
+                      <span className="text-[10px] opacity-80 block mt-0.5">Só volta quando você clicar em Retomar</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setSuspendResumeMode('scheduled'); setSuspendFormError(''); }}
+                      className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                        suspendResumeMode === 'scheduled'
+                          ? 'bg-emerald-50 border-emerald-400 text-emerald-900'
+                          : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span className="text-xs font-bold block">Retomada Programada</span>
+                      <span className="text-[10px] opacity-80 block mt-0.5">Volta automaticamente na data escolhida</span>
+                    </button>
+                  </div>
+                </div>
+
+                {suspendResumeMode === 'scheduled' && (
+                  <div className="bg-emerald-50/60 p-3.5 rounded-xl border border-emerald-100 space-y-2.5">
+                    <label className="block text-[11px] font-bold text-emerald-900">
+                      Data de Retomada Automática
+                    </label>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {[
+                        { label: '+2 semanas', days: 14 },
+                        { label: '+4 semanas', days: 28 },
+                        { label: '+30 dias', days: 30 },
+                      ].map((preset) => (
+                        <button
+                          key={preset.days}
+                          type="button"
+                          onClick={() => {
+                            setSuspendResumeDateInput(addDaysToYmd(getBrasiliaTodayYmd(), preset.days));
+                            setSuspendFormError('');
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-100 text-[11px] font-semibold text-emerald-800 cursor-pointer"
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="date"
+                      required
+                      value={suspendResumeDateInput}
+                      onChange={(e) => {
+                        setSuspendResumeDateInput(e.target.value);
+                        setSuspendFormError('');
+                      }}
+                      className="w-full px-3 py-2 border border-emerald-200 rounded-lg text-xs font-semibold text-slate-800 bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                    />
+                    <span className="text-[10px] text-emerald-800 block">
+                      Você ainda poderá clicar em "Retomar Desconto" manualmente antes dessa data, se desejar.
+                    </span>
+                  </div>
+                )}
+
+                {suspendFormError && (
+                  <p className="text-xs font-semibold text-rose-600 bg-rose-50 border border-rose-100 rounded-lg px-3 py-2">
+                    {suspendFormError}
+                  </p>
+                )}
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setShowSuspendDiscountModal(false)}
+                    className="px-4 py-2 text-xs font-semibold text-slate-500 hover:bg-slate-100 rounded-lg transition-all cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 text-xs font-bold bg-amber-500 hover:bg-amber-600 text-white rounded-lg shadow-xs transition-all cursor-pointer"
+                  >
+                    Confirmar Suspensão
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
 
         {/* MODAL: END RENTAL */}
         {showEndRentalModal && (
@@ -1240,9 +1911,43 @@ export default function RentalsTab({
                         <span className="text-slate-400">Placa:</span>
                         <span className="font-mono font-medium text-slate-700">{vehicle?.plate}</span>
                       </div>
-                      <div className="flex justify-between">
+                      <div className="flex justify-between items-center">
                         <span className="text-slate-400">Aluguel Semanal:</span>
-                        <span className="font-bold text-slate-800 font-mono">{formatCurrency(r.weeklyRate)}</span>
+                        {(() => {
+                          const ds = getRentalDiscountSummary(r);
+                          if (ds.state === 'active') {
+                            return (
+                              <span className="flex items-center gap-1.5">
+                                <span className="text-[10px] text-slate-400 line-through font-mono">{formatCurrency(ds.baseRate)}</span>
+                                <span className="font-bold text-emerald-600 font-mono">{formatCurrency(ds.effectiveRate)}</span>
+                                <span className="text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 px-1 py-0.2 rounded">
+                                  -{formatCurrency(ds.discountAmount)}
+                                </span>
+                              </span>
+                            );
+                          }
+                          if (ds.state === 'scheduled') {
+                            return (
+                              <span className="flex items-center gap-1.5">
+                                <span className="font-bold text-slate-800 font-mono">{formatCurrency(ds.baseRate)}</span>
+                                <span className="text-[9px] font-bold bg-sky-50 text-sky-700 border border-sky-200 px-1 py-0.2 rounded" title={`Desconto inicia em ${formatBrDate(ds.appliedAt)}`}>
+                                  -{formatCurrency(ds.discountAmount)} em {formatBrDate(ds.appliedAt).slice(0, 5)}
+                                </span>
+                              </span>
+                            );
+                          }
+                          if (ds.state === 'suspended_manual' || ds.state === 'suspended_scheduled') {
+                            return (
+                              <span className="flex items-center gap-1.5">
+                                <span className="font-bold text-slate-800 font-mono">{formatCurrency(ds.baseRate)}</span>
+                                <span className="text-[9px] font-bold bg-amber-50 text-amber-700 border border-amber-200 px-1 py-0.2 rounded">
+                                  Desc. suspenso
+                                </span>
+                              </span>
+                            );
+                          }
+                          return <span className="font-bold text-slate-800 font-mono">{formatCurrency(r.weeklyRate)}</span>;
+                        })()}
                       </div>
                       <div className="flex justify-between">
                         <span className="text-slate-400">Caução Retido:</span>

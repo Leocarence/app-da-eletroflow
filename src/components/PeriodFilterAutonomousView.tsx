@@ -25,6 +25,7 @@ import {
 import { Vehicle, FutureExpense, Transaction, Rental } from '../types';
 import { getBrasiliaDateStr } from '../utils/dateUtils';
 import { isFinancingTransaction, isMaintenanceTransaction, isOccasionalAcquisitionTransaction } from '../utils/transactions';
+import { getEffectiveWeeklyRate } from '../utils/rentalDiscount';
 import { getEffectiveRentalPaymentWeekday, getWeekdayName } from './RentalsTab';
 import { ProjectedRevenueItem, ProjectedExpenseItem } from './FutureExpensesForecastModal';
 
@@ -122,8 +123,8 @@ export const PeriodFilterAutonomousView: React.FC<PeriodFilterAutonomousViewProp
       const daysInMonth = new Date(y, m, 0).getDate();
       (rentals || []).filter(r => !r.isDeleted).forEach(r => {
         const veh = vehiclesMap.get(r.vehicleId);
-        const weeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
-        if (weeklyRate <= 0) return;
+        const baseWeeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
+        if (baseWeeklyRate <= 0) return;
 
         const targetWeekday = getEffectiveRentalPaymentWeekday(r);
 
@@ -142,7 +143,7 @@ export const PeriodFilterAutonomousView: React.FC<PeriodFilterAutonomousViewProp
                 Math.abs(new Date(t.date + 'T12:00:00Z').getTime() - new Date(dateStr + 'T12:00:00Z').getTime()) <= 3 * 86400000
               );
               if (!hasRecorded) {
-                rev += weeklyRate;
+                rev += getEffectiveWeeklyRate(r, dateStr, veh?.weeklyRate || 0);
               }
             }
           }
@@ -310,8 +311,8 @@ export const PeriodFilterAutonomousView: React.FC<PeriodFilterAutonomousViewProp
     // 2. Contracts (covering scheduled weeks in period without a duplicate transaction)
     (rentals || []).filter(r => !r.isDeleted).forEach(r => {
       const veh = vehiclesMap.get(r.vehicleId);
-      const weeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
-      if (weeklyRate <= 0) return;
+      const baseWeeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
+      if (baseWeeklyRate <= 0) return;
 
       const targetWeekday = getEffectiveRentalPaymentWeekday(r);
       const weekdayName = getWeekdayName(targetWeekday);
@@ -330,15 +331,19 @@ export const PeriodFilterAutonomousView: React.FC<PeriodFilterAutonomousViewProp
             // Para datas passadas, lançamentos reais registrados em 'transactions' são a fonte soberana da verdade contábil.
             if (dateStr > todayStr && !hasTxNearDate(r.vehicleId, dateStr)) {
               const [yr, mo, da] = dateStr.split('-');
+              const effectiveRate = getEffectiveWeeklyRate(r, dateStr, veh?.weeklyRate || 0);
+              const hasDateDiscount = effectiveRate < baseWeeklyRate;
               revenuesItems.push({
                 id: `rev_${r.id}_${dateStr}`,
                 source: 'contrato',
                 title: `Aluguel: ${r.tenantName}`,
-                description: `Pagamento semanal (${weekdayName})`,
+                description: hasDateDiscount
+                  ? `Pagamento semanal (${weekdayName}) • desc. fidelidade`
+                  : `Pagamento semanal (${weekdayName})`,
                 category: 'Locação Semanal',
                 dueDate: dateStr,
                 installmentLabel: `Semana de ${da}/${mo}`,
-                value: weeklyRate,
+                value: effectiveRate,
                 vehicleId: r.vehicleId,
                 vehiclePlate: veh?.plate,
                 vehicleModel: veh?.brandModel,
@@ -503,8 +508,8 @@ export const PeriodFilterAutonomousView: React.FC<PeriodFilterAutonomousViewProp
       // 1. Contract revenues scheduled in intermediate interval
       (rentals || []).filter(r => !r.isDeleted && r.status === 'active').forEach(r => {
         const veh = vehiclesMap.get(r.vehicleId);
-        const weeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
-        if (weeklyRate <= 0) return;
+        const baseWeeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
+        if (baseWeeklyRate <= 0) return;
         const targetWeekday = getEffectiveRentalPaymentWeekday(r);
         const c = new Date(tomorrowStr + 'T12:00:00Z');
         const e = new Date(dayBeforeStartStr + 'T12:00:00Z');
@@ -515,7 +520,7 @@ export const PeriodFilterAutonomousView: React.FC<PeriodFilterAutonomousViewProp
             const beforeEnd = !r.endDate || dStr <= r.endDate || r.status === 'active';
             if (afterStart && beforeEnd) {
               if (!hasTxNearDate(r.vehicleId, dStr)) {
-                intermediateNet += weeklyRate;
+                intermediateNet += getEffectiveWeeklyRate(r, dStr, veh?.weeklyRate || 0);
               }
             }
           }

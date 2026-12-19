@@ -1,9 +1,12 @@
 <!doctype html>
-<html lang="en">
+<html lang="pt-BR">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>Eletroflow | Gestão de Locação & Recarga</title>
+    <meta name="description" content="Aplicativo de alta performance para gestão de frotas, locações e recargas, integrado com controle financeiro, caução e planejamento de despesas." />
+    <meta property="og:title" content="Eletroflow | Gestão de Locação & Recarga" />
+    <meta property="og:description" content="Aplicativo de alta performance para gestão de frotas, locações e recargas, integrado com controle financeiro, caução e planejamento de despesas." />
     <script>
       // Gracefully silence Vite dev HMR/WebSocket transport errors in preview iframe
       window.addEventListener('error', function(event) {
@@ -32,15 +35,16 @@
     </script>
     
     <!-- Meta tags especificas para iOS e Android -->
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Eletroflow" />
     <meta name="theme-color" content="#059669" />
     
     <!-- Icones para Favorito, Atalho e iOS Touch Icon -->
-    <link rel="icon" type="image/jpeg" href="/eletroflow_logo.jpg" />
-    <link rel="shortcut icon" type="image/jpeg" href="/eletroflow_logo.jpg" />
-    <link rel="apple-touch-icon" href="/eletroflow_logo.jpg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="shortcut icon" type="image/png" href="/pwa-192x192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     
     <!-- Web App Manifest -->
     <link rel="manifest" href="/manifest.json" />

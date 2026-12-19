@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { motion } from 'motion/react';
+import { getEffectiveWeeklyRate } from '../utils/rentalDiscount';
 import { 
   DollarSign, 
   Car, 
@@ -357,8 +358,8 @@ export function FinancialsTab({
       // 1. Revenues from Active Rental Contracts (Itemized by driver's exact weekly payment day)
       activeRentals.forEach(r => {
         const veh = vehiclesMap.get(r.vehicleId);
-        const weeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
-        if (weeklyRate <= 0) return;
+        const baseWeeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
+        if (baseWeeklyRate <= 0) return;
 
         // Se o contrato começa após o encerramento deste mês avaliado, ainda não é faturado nele
         if (r.startDate && r.startDate > monthEndDateStr) return;
@@ -385,15 +386,19 @@ export function FinancialsTab({
 
         validDates.forEach(dateStr => {
           const [yr, mo, da] = dateStr.split('-');
+          const effectiveRate = getEffectiveWeeklyRate(r, dateStr, veh?.weeklyRate || 0);
+          const hasDateDiscount = effectiveRate < baseWeeklyRate;
           items.push({
             id: `rev_rental_${r.id}_${dateStr}`,
             source: 'contrato',
             title: `Aluguel: ${r.tenantName}`,
-            description: `Pagamento semanal (${weekdayName})`,
+            description: hasDateDiscount
+              ? `Pagamento semanal (${weekdayName}) • desc. fidelidade`
+              : `Pagamento semanal (${weekdayName})`,
             category: 'Locação Semanal',
             dueDate: dateStr,
             installmentLabel: `Semana de ${da}/${mo}`,
-            value: weeklyRate,
+            value: effectiveRate,
             vehicleId: r.vehicleId,
             vehiclePlate: veh?.plate,
             vehicleModel: veh?.brandModel,
@@ -561,8 +566,8 @@ export function FinancialsTab({
 
       (rentals || []).filter(r => !r.isDeleted && r.status === 'active').forEach(r => {
         const veh = vehiclesMap.get(r.vehicleId);
-        const weeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
-        if (weeklyRate <= 0) return;
+        const baseWeeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
+        if (baseWeeklyRate <= 0) return;
         const targetWeekday = getEffectiveRentalPaymentWeekday(r);
         let curr = new Date(tomorrowStr + 'T12:00:00Z');
         const end = new Date(curMonthEndStr + 'T12:00:00Z');
@@ -572,7 +577,7 @@ export function FinancialsTab({
             const afterStart = !r.startDate || dateStr >= r.startDate;
             const beforeEnd = !r.endDate || dateStr <= r.endDate || r.status === 'active';
             if (afterStart && beforeEnd && !hasTxNearDate(r.vehicleId, dateStr)) {
-              remainingCurrentMonthNet += weeklyRate;
+              remainingCurrentMonthNet += getEffectiveWeeklyRate(r, dateStr, veh?.weeklyRate || 0);
             }
           }
           curr.setUTCDate(curr.getUTCDate() + 1);
@@ -888,8 +893,8 @@ export function FinancialsTab({
     // B. Projected weekly rental revenues from contracts for dates not already covered by recorded transactions
     (rentals || []).filter(r => !r.isDeleted).forEach(r => {
       const veh = vehiclesMap.get(r.vehicleId);
-      const weeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
-      if (weeklyRate <= 0) return;
+      const baseWeeklyRate = r.weeklyRate || veh?.weeklyRate || 0;
+      if (baseWeeklyRate <= 0) return;
 
       const targetWeekday = getEffectiveRentalPaymentWeekday(r);
       const weekdayName = getWeekdayName(targetWeekday);
@@ -907,15 +912,19 @@ export function FinancialsTab({
           if (afterStart && beforeEnd) {
             if (!hasTxNearDate(r.vehicleId, dateStr)) {
               const [yr, mo, da] = dateStr.split('-');
+              const effectiveRate = getEffectiveWeeklyRate(r, dateStr, veh?.weeklyRate || 0);
+              const hasDateDiscount = effectiveRate < baseWeeklyRate;
               revenuesItems.push({
                 id: `rev_${r.id}_${dateStr}`,
                 source: 'contrato',
                 title: `Aluguel: ${r.tenantName}`,
-                description: `Pagamento semanal (${weekdayName})`,
+                description: hasDateDiscount
+                  ? `Pagamento semanal (${weekdayName}) • desc. fidelidade`
+                  : `Pagamento semanal (${weekdayName})`,
                 category: 'Locação Semanal',
                 dueDate: dateStr,
                 installmentLabel: `Semana de ${da}/${mo}`,
-                value: weeklyRate,
+                value: effectiveRate,
                 vehicleId: r.vehicleId,
                 vehiclePlate: veh?.plate,
                 vehicleModel: veh?.brandModel,

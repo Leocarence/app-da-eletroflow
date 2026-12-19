@@ -47,8 +47,15 @@ import {
   Volume2,
   FileDown,
   Copy,
-  Check
+  Check,
+  Globe,
+  AudioLines,
+  Brain,
+  MoveHorizontal,
+  StopCircle
 } from 'lucide-react';
+import { SkywalkerLiveOverlay, LiveTurnPayload } from './SkywalkerLiveOverlay';
+import { PwaInstallBanner } from './PwaInstallBanner';
 
 export interface GestorIATabProps {
   vehicles: Vehicle[];
@@ -120,6 +127,12 @@ interface ChatMessage {
     description: string;
     targetTab?: 'dashboard' | 'financials' | 'transactions' | 'vehicles' | 'rentals' | 'users';
   }>;
+  sources?: Array<{
+    title: string;
+    url: string;
+  }>;
+  origin?: 'text' | 'live';
+  isStreaming?: boolean;
 }
 
 const INITIAL_MESSAGE: ChatMessage = {
@@ -130,11 +143,11 @@ const INITIAL_MESSAGE: ChatMessage = {
 };
 
 const QUICK_PROMPTS = [
-  { label: '💰 Saldo & Receita', prompt: 'Qual o saldo atual em caixa e o total de receitas acumuladas?' },
+  { label: '💰 Saldo & Rentabilidade', prompt: 'Qual o saldo atual em caixa, receitas acumuladas e a rentabilidade líquida geral e do mês?' },
+  { label: '🌐 Estudo de Aquisição (App + Web)', prompt: 'Considere todo o nosso fluxo financeiro, rentabilidade e histórico de aquisições; após, pesquise na internet qual o melhor modelo de veículo poderíamos adquirir hoje conforme o perfil da nossa empresa.' },
   { label: '📄 Emitir Relatório PDF', prompt: 'Emita um relatório executivo completo em PDF com o resumo financeiro, veículos e contratos ativos para download.' },
   { label: '🚗 Veículos Livres & Oficina', prompt: 'Quais veículos estão disponíveis para locação e quais estão na oficina?' },
   { label: '📅 Despesas Próximos 30 dias', prompt: 'Quais são as despesas futuras previstas para os próximos 30 dias?' },
-  { label: '📊 Carro Mais Lucrativo', prompt: 'Qual veículo gerou maior receita em aluguéis e qual teve mais gastos de manutenção?' },
   { label: '👥 Contratos Ativos', prompt: 'Quantos contratos estão ativos atualmente e qual o valor semanal de cada um?' }
 ];
 
@@ -172,10 +185,40 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
 
   const [inputMessage, setInputMessage] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [streamingStatus, setStreamingStatus] = useState<string>('');
+  const [responseMode, setResponseMode] = useState<'fast' | 'deep'>(() => {
+    try {
+      const saved = localStorage.getItem('loca_skywalker_mode');
+      if (saved === 'fast' || saved === 'deep') return saved;
+    } catch {}
+    return 'fast';
+  });
+  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('loca_skywalker_web');
+      if (saved === '0') return false;
+    } catch {}
+    return true;
+  });
+  const [isLiveOpen, setIsLiveOpen] = useState(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
   const [attachments, setAttachments] = useState<AttachedFileItem[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [selectedPreviewImage, setSelectedPreviewImage] = useState<string | null>(null);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('loca_skywalker_mode', responseMode);
+    } catch {}
+  }, [responseMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('loca_skywalker_web', webSearchEnabled ? '1' : '0');
+    } catch {}
+  }, [webSearchEnabled]);
 
   const handleCopyMessage = async (msg: ChatMessage) => {
     try {
@@ -640,47 +683,102 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     }
   };
 
-  // Dynamic Mouse & Touch Drag Resizing
+  // Dynamic Mouse & Touch 2D Resizing (Vertical + Lateral Width)
   const [chatHeight, setChatHeight] = useState<number>(() => {
     try {
       const stored = localStorage.getItem('loca_skywalker_chat_height');
       if (stored) {
         const val = parseInt(stored, 10);
-        if (!isNaN(val) && val >= 380 && val <= 2400) return val;
+        if (!isNaN(val) && val >= 420 && val <= 2400) return val;
       }
     } catch (_) {}
     return 680;
   });
+
+  const [widthPreset, setWidthPreset] = useState<'standard' | 'wide' | 'custom'>(() => {
+    try {
+      const stored = localStorage.getItem('loca_skywalker_chat_width_preset');
+      if (stored === 'standard' || stored === 'wide' || stored === 'custom') return stored;
+    } catch (_) {}
+    return 'standard';
+  });
+
+  const [chatWidth, setChatWidth] = useState<number>(() => {
+    try {
+      const stored = localStorage.getItem('loca_skywalker_chat_width');
+      if (stored) {
+        const val = parseInt(stored, 10);
+        if (!isNaN(val) && val >= 640 && val <= 2400) return val;
+      }
+    } catch (_) {}
+    return 1240;
+  });
+
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
+  const [resizeAxis, setResizeAxis] = useState<'vertical' | 'left' | 'right' | 'corner' | null>(null);
   const isResizingRef = useRef(false);
-  const startYRef = useRef(0);
-  const startHeightRef = useRef(680);
+  const containerRef = useRef<HTMLDivElement | null>(null);
 
-  const startResizing = (e: React.MouseEvent | React.TouchEvent) => {
+  const applyWidthPreset = (preset: 'standard' | 'wide') => {
+    setIsFullscreen(false);
+    setWidthPreset(preset);
+    try {
+      localStorage.setItem('loca_skywalker_chat_width_preset', preset);
+    } catch (_) {}
+  };
+
+  const startResizing = (
+    e: React.MouseEvent | React.TouchEvent,
+    axis: 'vertical' | 'left' | 'right' | 'corner' = 'vertical'
+  ) => {
     if (isFullscreen) return;
-    if ('button' in e && e.button !== 0) return; // only left click
+    if ('button' in e && e.button !== 0) return;
     e.preventDefault();
+    e.stopPropagation();
+
     isResizingRef.current = true;
     setIsResizing(true);
-    const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
-    startYRef.current = clientY;
-    startHeightRef.current = chatHeight;
+    setResizeAxis(axis);
+
+    const startX = 'touches' in e ? e.touches[0].clientX : e.clientX;
+    const startY = 'touches' in e ? e.touches[0].clientY : e.clientY;
+    const startH = chatHeight;
+    const measuredW = containerRef.current?.getBoundingClientRect().width || chatWidth;
 
     const onMove = (moveEvent: MouseEvent | TouchEvent) => {
       if (!isResizingRef.current) return;
+      const currentX = 'touches' in moveEvent ? moveEvent.touches[0].clientX : moveEvent.clientX;
       const currentY = 'touches' in moveEvent ? moveEvent.touches[0].clientY : moveEvent.clientY;
-      const deltaY = currentY - startYRef.current;
-      const newHeight = Math.max(380, Math.min(2400, startHeightRef.current + deltaY));
-      setChatHeight(newHeight);
-      try {
-        localStorage.setItem('loca_skywalker_chat_height', String(newHeight));
-      } catch (_) {}
+
+      if (axis === 'vertical' || axis === 'corner') {
+        const deltaY = currentY - startY;
+        const newHeight = Math.max(420, Math.min(2400, Math.round(startH + deltaY)));
+        setChatHeight(newHeight);
+        try {
+          localStorage.setItem('loca_skywalker_chat_height', String(newHeight));
+        } catch (_) {}
+      }
+
+      if (axis === 'left' || axis === 'right' || axis === 'corner') {
+        const deltaX = currentX - startX;
+        // Centered container grows symmetrically, so multiplying by 2 keeps the edge glued to the cursor
+        const signedDelta = axis === 'left' ? -deltaX * 2 : deltaX * 2;
+        const maxViewportWidth = Math.max(760, window.innerWidth - 28);
+        const newWidth = Math.max(640, Math.min(maxViewportWidth, Math.round(measuredW + signedDelta)));
+        setWidthPreset('custom');
+        setChatWidth(newWidth);
+        try {
+          localStorage.setItem('loca_skywalker_chat_width_preset', 'custom');
+          localStorage.setItem('loca_skywalker_chat_width', String(newWidth));
+        } catch (_) {}
+      }
     };
 
     const onEnd = () => {
       isResizingRef.current = false;
       setIsResizing(false);
+      setResizeAxis(null);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onEnd);
       window.removeEventListener('touchmove', onMove);
@@ -975,176 +1073,147 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     handleSendMessage(inputMessage, [audioFile]);
   };
 
+  const buildCompactLiveData = () => ({
+    vehicles: vehicles.filter((v) => !v.isDeleted),
+    rentals: rentals.filter((r) => !r.isDeleted),
+    transactions: transactions.filter((t) => !t.isDeleted),
+    futureExpenses: futureExpenses.filter((fe) => !fe.isDeleted),
+    interestedLeads,
+    currentUser: currentUser
+      ? { name: currentUser.name, email: currentUser.email, role: currentUser.role }
+      : null,
+    financials,
+  });
+
+  const handleStopStreaming = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setIsLoading(false);
+    setStreamingStatus('');
+  };
+
+  const handleExecuteLiveAction = (name: string, args: Record<string, any>) => {
+    const result = executeFunctionCalls([{ name, args }]);
+    return { executed: result.executed };
+  };
+
+  const handleCommitLiveTurn = (turn: LiveTurnPayload) => {
+    const nowTime = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const appended: ChatMessage[] = [];
+    if (turn.userText) {
+      appended.push({
+        id: 'live_u_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+        role: 'user',
+        text: turn.userText,
+        timestamp: nowTime,
+        origin: 'live',
+      });
+    }
+    if (turn.modelText || (turn.executedActions && turn.executedActions.length > 0)) {
+      appended.push({
+        id: 'live_m_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+        role: 'model',
+        text: turn.modelText || 'Ação executada durante a Conversa ao Vivo.',
+        timestamp: nowTime,
+        origin: 'live',
+        sources: turn.sources,
+        actionsExecuted: turn.executedActions?.map((a) => ({
+          type: 'Confirmado ao Vivo',
+          description: a.summary,
+        })),
+      });
+    }
+    if (appended.length > 0) {
+      setMessages((prev) => [...prev, ...appended]);
+    }
+  };
+
   const handleSendMessage = async (textToSend?: string, customAttachments?: AttachedFileItem[]) => {
     const query = (textToSend !== undefined ? textToSend : inputMessage).trim();
     const activeAttachments = customAttachments || attachments;
     const hasAttachments = activeAttachments.length > 0;
     if ((!query && !hasAttachments) || isLoading) return;
 
-    const attachedSnapshot = activeAttachments.map(a => ({
+    const attachedSnapshot = activeAttachments.map((a) => ({
       name: a.name,
       type: a.type,
       dataUrl: a.dataUrl,
       isImage: a.isImage,
       isAudio: a.isAudio,
-      size: a.size
+      size: a.size,
     }));
 
-    const attachmentsForApi = activeAttachments.map(a => ({
+    const attachmentsForApi = activeAttachments.map((a) => ({
       name: a.name,
       mimeType: a.type,
-      data: a.base64
+      data: a.base64,
     }));
 
     const hasAudioOnly = !query && activeAttachments.length === 1 && activeAttachments[0].isAudio;
-    const displayText = query || (hasAudioOnly
-      ? '🎙️ Mensagem de voz enviada para o Skywalker'
-      : activeAttachments.length === 1
-      ? `[Arquivo anexado: ${activeAttachments[0].name}]`
-      : `[${activeAttachments.length} arquivos anexados para análise]`);
+    const displayText =
+      query ||
+      (hasAudioOnly
+        ? '🎙️ Mensagem de voz enviada para o Skywalker'
+        : activeAttachments.length === 1
+        ? `[Arquivo anexado: ${activeAttachments[0].name}]`
+        : `[${activeAttachments.length} arquivos anexados para análise]`);
 
+    const nowTs = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
     const userMsg: ChatMessage = {
       id: 'msg_' + Date.now(),
       role: 'user',
       text: displayText,
-      timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
-      attachments: attachedSnapshot.length > 0 ? attachedSnapshot : undefined
+      timestamp: nowTs,
+      attachments: attachedSnapshot.length > 0 ? attachedSnapshot : undefined,
     };
 
-    const newMessages = [...messages, userMsg];
-    setMessages(newMessages);
+    const streamMsgId = 'msg_model_' + (Date.now() + 1);
+    const placeholderModelMsg: ChatMessage = {
+      id: streamMsgId,
+      role: 'model',
+      text: '',
+      timestamp: nowTs,
+      isStreaming: true,
+    };
+
+    setMessages((prev) => [...prev, userMsg, placeholderModelMsg]);
     setInputMessage('');
     if (!customAttachments) {
       setAttachments([]);
     }
     setIsLoading(true);
+    setStreamingStatus(
+      responseMode === 'deep'
+        ? 'Preparando análise profunda...'
+        : 'Skywalker conectando...'
+    );
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
-      // Build snapshot context with all accessible data
-      const totalFinancing = transactions
-        .filter(t => isFinancingTransaction(t))
-        .reduce((sum, t) => sum + t.value, 0);
-
-      const totalMaintenanceAll = transactions
-        .filter(t => isMaintenanceTransaction(t))
-        .reduce((sum, t) => sum + t.value, 0);
-
-      const contextSnapshot = {
-        hoje: getBrasiliaDateStr(),
-        financeiro: {
-          dinheiroEmCaixa: financials.currentCash,
-          receitasTotais: financials.totalRevenues,
-          despesasTotais: financials.totalExpenses,
-          caucaoEmMaos: financials.activeCaucaoInHand,
-          despesasFinanciamentoTotal: totalFinancing,
-          despesasManutencaoTotal: totalMaintenanceAll,
-          outrasDespesasOperacionais: Math.max(0, financials.totalExpenses - totalFinancing - totalMaintenanceAll)
-        },
-        separacaoFinanceira: {
-          despesasFinanciamentoTotal: totalFinancing,
-          despesasManutencaoTotal: totalMaintenanceAll,
-          outrasDespesasOperacionais: Math.max(0, financials.totalExpenses - totalFinancing - totalMaintenanceAll),
-          financiamentosFuturos: futureExpenses.filter(fe => fe.category === 'Financiamento').map(fe => ({
-            descricao: fe.description,
-            valorParcela: fe.value,
-            totalParcelas: fe.installmentsCount,
-            parcelasPendentes: fe.installments.filter(i => i.status === 'pending').length
-          }))
-        },
-        frota: vehicles.filter(v => !v.isDeleted).map(v => {
-          const currentRental = rentals.find(r => r.vehicleId === v.id && r.status === 'active' && !r.isDeleted);
-          const vehicleMaintenanceTxs = transactions.filter(t => 
-            (t.vehicleId === v.id || (t.description && t.description.includes(v.plate))) &&
-            isMaintenanceTransaction(t)
-          );
-          const totalMaintenance = vehicleMaintenanceTxs.reduce((sum, t) => sum + t.value, 0);
-          return {
-            id: v.id,
-            placa: v.plate,
-            modelo: v.brandModel,
-            status: v.status,
-            valorSemanal: v.weeklyRate,
-            caucao: v.depositValue,
-            kmAtual: v.mileage,
-            dataKm: v.mileageDate,
-            afericoesMensais: v.monthlyMileages || {},
-            notasMensais: v.monthlyNotes || {},
-            historicoKm: v.mileageHistory || [],
-            locatarioAtual: currentRental ? currentRental.tenantName : null,
-            totalGastoManutencao: totalMaintenance,
-            quantidadeManutencoes: vehicleMaintenanceTxs.length,
-            historicoManutencoes: vehicleMaintenanceTxs.map(mt => ({
-              data: mt.date,
-              descricao: mt.description,
-              valor: mt.value,
-              categoria: mt.category
-            }))
-          };
-        }),
-        contratos: rentals.filter(r => !r.isDeleted).map(r => {
-          const v = vehicles.find(veh => veh.id === r.vehicleId);
-          return {
-            id: r.id,
-            veiculoPlaca: v ? v.plate : 'N/A',
-            veiculoModelo: v ? v.brandModel : 'N/A',
-            locatario: r.tenantName,
-            telefone: r.phone,
-            inicio: r.startDate,
-            fim: r.endDate,
-            valorSemanal: r.weeklyRate,
-            caucao: r.depositValue,
-            status: r.status,
-            diaPagamentoSemana: r.paymentDayOfWeek
-          };
-        }),
-        extratoRecente: transactions.slice(-140).map(t => {
-          const v = t.vehicleId ? vehicles.find(veh => veh.id === t.vehicleId) : null;
-          return {
-            id: t.id,
-            data: t.date,
-            tipo: t.type,
-            valor: t.value,
-            categoria: t.category,
-            descricao: t.description,
-            placa: v ? v.plate : null
-          };
-        }),
-        despesasFuturas: futureExpenses.map(fe => ({
-          id: fe.id,
-          descricao: fe.description,
-          categoria: fe.category,
-          valorParcela: fe.value,
-          totalParcelas: fe.installmentsCount,
-          diaVencimento: fe.dueDay,
-          parcelasPendentes: fe.installments.filter(i => i.status === 'pending').map(i => i.dueDate)
-        })),
-        interessadosNaFila: interestedLeads.map(l => ({
-          id: l.id,
-          nome: l.name,
-          telefone: l.phone,
-          documentoAprovado: l.docApproved,
-          observacoes: l.notes
-        })),
-        usuarioConectado: currentUser ? {
-          nome: currentUser.name,
-          email: currentUser.email,
-          papel: currentUser.role
-        } : null
-      };
-
-      const defaultPromptForMedia = activeAttachments.some(a => a.isAudio)
-        ? "Ouça atentamente esta mensagem de áudio do usuário e execute ou responda exatamente o que foi solicitado."
-        : "Por favor, analise minuciosamente os arquivos/documentos anexados e processe as informações no sistema.";
+      const defaultPromptForMedia = activeAttachments.some((a) => a.isAudio)
+        ? 'Ouça atentamente esta mensagem de áudio do usuário e execute ou responda exatamente o que foi solicitado.'
+        : 'Por favor, analise minuciosamente os arquivos/documentos anexados e processe as informações no sistema.';
 
       const res = await fetch('/api/gestor-ia/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
         body: JSON.stringify({
           message: query || defaultPromptForMedia,
-          history: messages.slice(-8).map(m => ({ role: m.role, text: m.text })),
-          context: contextSnapshot,
-          attachments: attachmentsForApi
-        })
+          history: messages.slice(-8).map((m) => ({ role: m.role, text: m.text })),
+          liveData: buildCompactLiveData(),
+          attachments: attachmentsForApi,
+          mode: responseMode,
+          webSearchEnabled,
+          stream: true,
+        }),
+        signal: controller.signal,
       });
 
       if (!res.ok) {
@@ -1153,79 +1222,190 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
           const errData = await res.json();
           serverErrorText = errData.error || errData.details || '';
         } catch (_) {}
-        if (serverErrorText.includes('models/') || serverErrorText.includes('404') || serverErrorText.includes('503') || serverErrorText.includes('high demand') || serverErrorText.startsWith('{')) {
-          serverErrorText = 'Os servidores de inteligência artificial estão com alta demanda temporária no momento. Por favor, aguarde alguns segundos e tente novamente.';
-        }
         throw new Error(serverErrorText || `Erro HTTP ${res.status} ao comunicar com o servidor.`);
       }
 
-      const data = await res.json();
+      let finalReplyText = '';
+      let finalFunctionCalls: Array<{ name: string; args: any }> = [];
+      let finalSources: Array<{ title: string; url: string }> = [];
 
-      let replyText = data.reply || 'Operação processada.';
-      if (replyText.startsWith('{') && replyText.includes('"error"')) {
-        replyText = 'Os servidores de inteligência artificial estão com alta demanda temporária. Por favor, aguarde alguns instantes e tente novamente.';
+      const contentType = res.headers.get('content-type') || '';
+
+      if (contentType.includes('text/event-stream') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let sepIdx = buffer.indexOf('\n\n');
+          while (sepIdx !== -1) {
+            const rawEvent = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            sepIdx = buffer.indexOf('\n\n');
+
+            let eventType = 'message';
+            let dataStr = '';
+            for (const line of rawEvent.split('\n')) {
+              if (line.startsWith('event:')) {
+                eventType = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataStr += line.slice(5).trim();
+              }
+            }
+            if (!dataStr) continue;
+
+            let payload: any;
+            try {
+              payload = JSON.parse(dataStr);
+            } catch {
+              continue;
+            }
+
+            if (eventType === 'status' && payload.text) {
+              setStreamingStatus(payload.text);
+            } else if (eventType === 'delta' && payload.text) {
+              finalReplyText += payload.text;
+              setStreamingStatus('');
+              const snapshotText = finalReplyText;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === streamMsgId ? { ...m, text: snapshotText } : m
+                )
+              );
+            } else if (eventType === 'sources' && Array.isArray(payload.sources)) {
+              finalSources = payload.sources;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === streamMsgId ? { ...m, sources: finalSources } : m
+                )
+              );
+            } else if (eventType === 'actions' && Array.isArray(payload.functionCalls)) {
+              finalFunctionCalls = payload.functionCalls;
+            } else if (eventType === 'done') {
+              if (payload.reply && !finalReplyText) {
+                finalReplyText = payload.reply;
+              }
+              if (Array.isArray(payload.functionCalls) && finalFunctionCalls.length === 0) {
+                finalFunctionCalls = payload.functionCalls;
+              }
+              if (Array.isArray(payload.sources) && finalSources.length === 0) {
+                finalSources = payload.sources;
+              }
+            } else if (eventType === 'error') {
+              throw new Error(payload.message || 'Erro no processamento da resposta.');
+            }
+          }
+        }
+      } else {
+        const data = await res.json();
+        finalReplyText = data.reply || 'Operação processada.';
+        finalFunctionCalls = data.functionCalls || [];
+        finalSources = data.sources || [];
       }
-      
+
+      if (!finalReplyText.trim()) {
+        finalReplyText =
+          finalFunctionCalls.length > 0
+            ? 'Comando processado com sucesso pelo Skywalker.'
+            : 'Entendido.';
+      }
+
       let actionsExecuted: Array<{ type: string; description: string; targetTab?: any }> = [];
       let generatedReports: GeneratedReportPayload[] = [];
-      if (data.functionCalls && data.functionCalls.length > 0) {
-        const result = executeFunctionCalls(data.functionCalls, replyText);
+      if (finalFunctionCalls.length > 0) {
+        const result = executeFunctionCalls(finalFunctionCalls, finalReplyText);
         actionsExecuted = result.executed;
         generatedReports = result.generatedReportsList;
         if (actionsExecuted.length > 0) {
-          showNotification(`✓ ${actionsExecuted.length} ação(ões) executada(s) pelo Skywalker.`, 'success');
+          showNotification(
+            `✓ ${actionsExecuted.length} ação(ões) executada(s) pelo Skywalker.`,
+            'success'
+          );
         }
       }
 
-      // If the user explicitly asked to emit/download a file/report and the model replied with text without invoking the tool,
-      // automatically create and trigger the download using the exact formatted response.
-      const requestedDownloadMatch = query.match(/(?:gerar|gere|emitir|emita|exportar|exporte|baixar|baixe|download|arquivo|relat[óo]rio\s+em)\s*.*?(pdf|csv|txt|json|planilha|relat[óo]rio)/i);
+      // Automatic faithful report fallback if user asked to download a report and tool wasn't triggered
+      const requestedDownloadMatch = query.match(
+        /(?:gerar|gere|emitir|emita|exportar|exporte|baixar|baixe|download|arquivo|relat[óo]rio\s+em)\s*.*?(pdf|csv|txt|json|planilha|relat[óo]rio)/i
+      );
       if (generatedReports.length === 0 && requestedDownloadMatch) {
         const fmtRaw = requestedDownloadMatch[1].toLowerCase();
         const detectedFormat: 'pdf' | 'csv' | 'txt' | 'json' =
-          fmtRaw === 'csv' || fmtRaw === 'planilha' ? 'csv' :
-          fmtRaw === 'txt' ? 'txt' :
-          fmtRaw === 'json' ? 'json' : 'pdf';
+          fmtRaw === 'csv' || fmtRaw === 'planilha'
+            ? 'csv'
+            : fmtRaw === 'txt'
+            ? 'txt'
+            : fmtRaw === 'json'
+            ? 'json'
+            : 'pdf';
         const fallbackReport: GeneratedReportPayload = {
           title: 'Relatório Executivo Skywalker IA',
           filename: `relatorio_skywalker_${getBrasiliaDateStr()}`,
           format: detectedFormat,
-          summary: replyText,
-          fullMarkdownText: replyText,
+          summary: finalReplyText,
+          fullMarkdownText: finalReplyText,
           headers: [],
-          rows: []
+          rows: [],
         };
         generatedReports.push(fallbackReport);
         triggerReportDownload(fallbackReport, detectedFormat);
       }
 
-      const modelMsg: ChatMessage = {
-        id: 'msg_' + Date.now(),
-        role: 'model',
-        text: replyText,
-        timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
-        generatedReports: generatedReports.length > 0 ? generatedReports : undefined,
-        actionsExecuted: actionsExecuted.length > 0 ? actionsExecuted : undefined
-      };
-
-      setMessages(prev => [...prev, modelMsg]);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === streamMsgId
+            ? {
+                ...m,
+                text: finalReplyText,
+                isStreaming: false,
+                sources: finalSources.length > 0 ? finalSources : undefined,
+                generatedReports: generatedReports.length > 0 ? generatedReports : undefined,
+                actionsExecuted: actionsExecuted.length > 0 ? actionsExecuted : undefined,
+              }
+            : m
+        )
+      );
     } catch (err: any) {
-      console.error("Skywalker chat error:", err);
-      let displayMsg = err?.message || 'Não consegui me comunicar com o servidor no momento. Por favor, verifique sua conexão ou tente novamente em instantes.';
-      if (displayMsg.startsWith('{') && displayMsg.includes('"error"')) {
-        displayMsg = 'Os servidores de inteligência artificial estão com alta demanda temporária. Por favor, tente novamente em alguns segundos.';
+      if (err?.name === 'AbortError') {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === streamMsgId
+              ? {
+                  ...m,
+                  text: m.text ? `${m.text}\n\n*(Geração interrompida pelo usuário)*` : 'Geração interrompida.',
+                  isStreaming: false,
+                }
+              : m
+          )
+        );
+        return;
       }
-      const errorMsg: ChatMessage = {
-        id: 'msg_' + Date.now(),
-        role: 'model',
-        text: displayMsg,
-        timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
-      };
-      setMessages(prev => [...prev, errorMsg]);
+
+      console.error('Skywalker chat error:', err);
+      let displayMsg =
+        err?.message ||
+        'Não consegui me comunicar com o servidor no momento. Por favor, verifique sua conexão ou tente novamente em instantes.';
+      if (displayMsg.startsWith('{') && displayMsg.includes('"error"')) {
+        displayMsg =
+          'Os servidores de inteligência artificial estão com alta demanda temporária. Por favor, tente novamente em alguns segundos.';
+      }
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === streamMsgId
+            ? { ...m, text: displayMsg, isStreaming: false }
+            : m
+        )
+      );
       showNotification(displayMsg, 'error');
     } finally {
+      abortControllerRef.current = null;
       setIsLoading(false);
-      setTimeout(() => inputRef.current?.focus(), 100);
+      setStreamingStatus('');
+      setTimeout(() => inputRef.current?.focus(), 80);
     }
   };
 
@@ -1410,39 +1590,75 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     );
   };
 
+  const computedWidthStyle: React.CSSProperties = isFullscreen
+    ? { width: '100%', maxWidth: '100%', height: 'calc(100vh - 80px)' }
+    : widthPreset === 'wide'
+    ? { width: '100%', maxWidth: '96vw', height: `${chatHeight}px` }
+    : widthPreset === 'custom'
+    ? { width: '100%', maxWidth: `min(${chatWidth}px, 96vw)`, height: `${chatHeight}px` }
+    : { width: '100%', maxWidth: '1240px', height: `${chatHeight}px` };
+
   return (
-    <div 
-      style={{ height: isFullscreen ? 'calc(100vh - 80px)' : `${chatHeight}px` }}
-      className={`flex flex-col bg-slate-900 border border-slate-800 rounded-2xl shadow-premium-2xl overflow-hidden animate-fade-in font-sans transition-[height] duration-150 ${isResizingRef.current ? 'select-none transition-none' : ''}`}
+    <div
+      ref={containerRef}
+      style={computedWidthStyle}
+      className={`relative mx-auto flex flex-col bg-slate-900 border border-slate-800 rounded-2xl shadow-premium-2xl overflow-hidden animate-fade-in font-sans transition-[height,max-width] duration-150 ${
+        isResizing ? 'select-none transition-none ring-1 ring-cyan-500/40' : ''
+      }`}
     >
-      
+      {/* LATERAL LEFT & RIGHT DRAG RESIZE HANDLES (Desktop / Tablet) */}
+      {!isFullscreen && (
+        <>
+          <div
+            onMouseDown={(e) => startResizing(e, 'left')}
+            onTouchStart={(e) => startResizing(e, 'left')}
+            title="Arraste lateralmente para ajustar a largura da janela do chat"
+            className={`hidden md:flex absolute left-0 top-14 bottom-6 w-2 z-30 cursor-ew-resize items-center justify-center group transition-colors ${
+              resizeAxis === 'left' ? 'bg-cyan-500/35' : 'hover:bg-cyan-500/20'
+            }`}
+          >
+            <div className="w-0.5 h-12 rounded-full bg-slate-600/60 group-hover:bg-cyan-400 transition-colors" />
+          </div>
+          <div
+            onMouseDown={(e) => startResizing(e, 'right')}
+            onTouchStart={(e) => startResizing(e, 'right')}
+            title="Arraste lateralmente para ajustar a largura da janela do chat"
+            className={`hidden md:flex absolute right-0 top-14 bottom-6 w-2 z-30 cursor-ew-resize items-center justify-center group transition-colors ${
+              resizeAxis === 'right' ? 'bg-cyan-500/35' : 'hover:bg-cyan-500/20'
+            }`}
+          >
+            <div className="w-0.5 h-12 rounded-full bg-slate-600/60 group-hover:bg-cyan-400 transition-colors" />
+          </div>
+        </>
+      )}
+
       {/* 1. TOP EXECUTIVE HEADER */}
-      <div className="px-5 py-3.5 bg-gradient-to-r from-slate-950 via-slate-900 to-slate-950 border-b border-slate-800/80 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3">
-          <div className="relative">
+      <div className="px-4 sm:px-5 py-3 bg-gradient-to-r from-slate-950 via-slate-900 to-slate-950 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="relative shrink-0">
             <div className="h-10 w-10 rounded-xl bg-gradient-to-tr from-cyan-600 to-brand-500 flex items-center justify-center text-white shadow-lg shadow-cyan-500/20 border border-cyan-400/40">
               <Bot className="h-5 w-5 text-white" />
             </div>
             <span className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full bg-emerald-400 border-2 border-slate-950 shadow-sm" title="Online" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h2 className="font-display font-bold text-white text-base tracking-tight flex items-center gap-1.5">
+              <h2 className="font-display font-bold text-white text-base tracking-tight flex items-center gap-1.5 truncate">
                 Skywalker
                 <span className="text-[10px] font-mono uppercase bg-cyan-500/20 text-cyan-300 font-bold px-1.5 py-0.5 rounded border border-cyan-500/30">
                   Gestor IA
                 </span>
               </h2>
             </div>
-            <p className="text-[11px] text-slate-400 font-sans">
-              Inteligência executiva integrada com acesso irrestrito a todas as abas e dados.
+            <p className="text-[11px] text-slate-400 font-sans truncate">
+              Dados em tempo real, pesquisa na internet e voz ao vivo.
             </p>
           </div>
         </div>
 
-        {/* Quick telemetry & Controls */}
-        <div className="flex items-center gap-2">
-          <div className="hidden md:flex items-center gap-3 px-3 py-1 bg-slate-800/60 rounded-lg border border-slate-700/50 text-[11px] font-mono text-slate-300">
+        {/* Quick telemetry, Live Voice CTA & Width Controls */}
+        <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+          <div className="hidden xl:flex items-center gap-3 px-3 py-1 bg-slate-800/60 rounded-lg border border-slate-700/50 text-[11px] font-mono text-slate-300">
             <span className="flex items-center gap-1">
               <Coins className="h-3 w-3 text-emerald-400" />
               Caixa: <b className="text-white">R$ {financials.currentCash.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</b>
@@ -1454,25 +1670,69 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
             </span>
           </div>
 
+          {/* Width Presets (Desktop/Tablet) */}
+          <div className="hidden md:flex items-center bg-slate-800/70 rounded-lg border border-slate-700/60 p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => applyWidthPreset('standard')}
+              title="Largura padrão"
+              className={`px-2 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                !isFullscreen && widthPreset === 'standard'
+                  ? 'bg-slate-700 text-white'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Padrão
+            </button>
+            <button
+              type="button"
+              onClick={() => applyWidthPreset('wide')}
+              title="Expandir lateralmente (Largo)"
+              className={`px-2 py-1 rounded-md font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                !isFullscreen && (widthPreset === 'wide' || widthPreset === 'custom')
+                  ? 'bg-cyan-600/30 text-cyan-200 border border-cyan-500/30'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <MoveHorizontal className="h-3 w-3" />
+              Largo
+            </button>
+          </div>
+
           <button
-            onClick={() => setIsFullscreen(!isFullscreen)}
-            title={isFullscreen ? "Restaurar tamanho padrão" : "Expandir janela do chat"}
-            className="p-2 text-slate-400 hover:text-white bg-slate-800/50 hover:bg-slate-800 rounded-lg border border-slate-700/60 transition-all cursor-pointer flex items-center gap-1 text-xs"
+            type="button"
+            onClick={() => setIsLiveOpen(true)}
+            title="Iniciar Conversa ao Vivo por Voz (estilo Gemini Live)"
+            className="px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-emerald-600 via-cyan-600 to-blue-600 hover:from-emerald-500 hover:via-cyan-500 hover:to-blue-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-md shadow-cyan-500/20 cursor-pointer transition-all active:scale-95"
           >
-            {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-            <span className="hidden sm:inline text-[11px] font-medium">{isFullscreen ? "Restaurar" : "Expandir"}</span>
+            <AudioLines className="h-3.5 w-3.5" />
+            <span>Ao Vivo</span>
           </button>
 
           <button
+            type="button"
+            onClick={() => setIsFullscreen(!isFullscreen)}
+            title={isFullscreen ? "Restaurar tamanho" : "Tela cheia"}
+            className="p-2 text-slate-400 hover:text-white bg-slate-800/50 hover:bg-slate-800 rounded-lg border border-slate-700/60 transition-all cursor-pointer flex items-center gap-1 text-xs"
+          >
+            {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            <span className="hidden sm:inline text-[11px] font-medium">{isFullscreen ? "Restaurar" : "Tela Cheia"}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleClearChat}
             title="Reiniciar Conversa"
             className="p-2 text-slate-400 hover:text-white bg-slate-800/50 hover:bg-slate-800 rounded-lg border border-slate-700/60 transition-all cursor-pointer flex items-center gap-1 text-xs"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline text-[11px] font-medium">Limpar</span>
+            <span className="hidden lg:inline text-[11px] font-medium">Limpar</span>
           </button>
         </div>
       </div>
+
+      {/* PWA Install Prompt Banner for mobile background audio continuity */}
+      <PwaInstallBanner />
 
       {/* 2. QUICK PROMPT CHIPS */}
       <div className="px-4 py-2 bg-slate-950/60 border-b border-slate-800/60 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
@@ -1507,7 +1767,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
                 </div>
               )}
 
-              <div className={`min-w-0 max-w-[90%] sm:max-w-[82%] flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+              <div className={`min-w-0 max-w-[92%] sm:max-w-[88%] flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
                 <div
                   className={`w-full min-w-0 overflow-hidden break-words rounded-2xl px-4 py-3 shadow-md ${
                     isUser
@@ -1569,8 +1829,27 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
 
                   {isUser ? (
                     <p className="text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap break-words">{msg.text}</p>
+                  ) : msg.isStreaming && !msg.text ? (
+                    <div className="flex items-center gap-2.5 py-0.5">
+                      <div className="flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '0ms' }} />
+                        <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '150ms' }} />
+                        <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '300ms' }} />
+                      </div>
+                      <span className="text-xs text-cyan-300 font-mono">
+                        {streamingStatus || 'Skywalker processando...'}
+                      </span>
+                    </div>
                   ) : (
-                    renderFormattedText(msg.text)
+                    <>
+                      {renderFormattedText(msg.text)}
+                      {msg.isStreaming && streamingStatus && (
+                        <div className="mt-2 flex items-center gap-2 text-[11px] text-cyan-300 font-mono animate-pulse">
+                          <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
+                          <span>{streamingStatus}</span>
+                        </div>
+                      )}
+                    </>
                   )}
 
                   {/* Render generated downloadable reports if any (only when requested) */}
@@ -1650,14 +1929,43 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
                       ))}
                     </div>
                   )}
+                  {/* Render grounded Web Sources if internet search was used */}
+                  {msg.sources && msg.sources.length > 0 && (
+                    <div className="mt-3 pt-2.5 border-t border-slate-700/80 space-y-1.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1 font-mono">
+                        <Globe className="h-3 w-3" />
+                        Fontes consultadas na internet:
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {msg.sources.map((src, sIdx) => (
+                          <a
+                            key={sIdx}
+                            href={src.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900/90 hover:bg-sky-950/80 border border-sky-500/30 hover:border-sky-400/60 text-[11px] text-sky-300 hover:text-sky-200 transition-colors max-w-[260px]"
+                          >
+                            <span className="truncate">{src.title}</span>
+                            <ExternalLink className="h-3 w-3 shrink-0" />
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                {/* Timestamp & Classic Copy Response Shortcut */}
+                {/* Timestamp, Live Origin Badge & Classic Copy Response Shortcut */}
                 <div className="flex items-center gap-2 mt-1 px-1">
                   <span className="text-[9.5px] text-slate-500 font-mono">
                     {msg.timestamp}
                   </span>
-                  {!isUser && (
+                  {msg.origin === 'live' && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-500/30 text-[9.5px] font-mono text-emerald-300">
+                      <AudioLines className="h-2.5 w-2.5" />
+                      Ao Vivo
+                    </span>
+                  )}
+                  {!isUser && !msg.isStreaming && (
                     <button
                       type="button"
                       onClick={() => handleCopyMessage(msg)}
@@ -1692,23 +2000,6 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
             </div>
           );
         })}
-
-        {/* Loading typing indicator */}
-        {isLoading && (
-          <div className="flex items-start gap-3 justify-start animate-fade-in">
-            <div className="h-8 w-8 rounded-lg bg-gradient-to-tr from-cyan-600 to-brand-500 flex items-center justify-center text-white shrink-0 shadow-md border border-cyan-400/30">
-              <Bot className="h-4 w-4" />
-            </div>
-            <div className="bg-slate-800/90 border border-slate-700/80 rounded-2xl rounded-tl-xs px-4 py-3 shadow-inner flex items-center gap-2">
-              <div className="flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '0ms' }} />
-                <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '150ms' }} />
-                <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '300ms' }} />
-              </div>
-              <span className="text-xs text-slate-400 font-mono ml-1">Skywalker processando dados...</span>
-            </div>
-          </div>
-        )}
 
         <div ref={messagesEndRef} />
       </div>
@@ -1834,6 +2125,73 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
           </div>
         )}
 
+        {/* Speed Mode, Web Search & Live Voice Toolbar */}
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Fast vs Deep Analysis segmented switch */}
+            <div className="inline-flex items-center bg-slate-900 rounded-lg border border-slate-700/80 p-0.5 text-[11px]">
+              <button
+                type="button"
+                disabled={isLoading}
+                onClick={() => setResponseMode('fast')}
+                title="Respostas em tempo real com streaming ultra-rápido"
+                className={`px-2 py-1 rounded-md font-medium flex items-center gap-1 transition-all cursor-pointer ${
+                  responseMode === 'fast'
+                    ? 'bg-cyan-600/30 text-cyan-200 border border-cyan-500/40'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Zap className="h-3 w-3 text-amber-400" />
+                Rápido
+              </button>
+              <button
+                type="button"
+                disabled={isLoading}
+                onClick={() => setResponseMode('deep')}
+                title="Raciocínio estendido para auditorias e estudos estratégicos"
+                className={`px-2 py-1 rounded-md font-medium flex items-center gap-1 transition-all cursor-pointer ${
+                  responseMode === 'deep'
+                    ? 'bg-indigo-600/35 text-indigo-200 border border-indigo-500/40'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Brain className="h-3 w-3 text-indigo-300" />
+                Análise Profunda
+              </button>
+            </div>
+
+            {/* Web Search Auto Toggle */}
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={() => setWebSearchEnabled((v) => !v)}
+              title={
+                webSearchEnabled
+                  ? 'Pesquisa na internet ativa em modo inteligente (sempre priorizando dados do Eletroflow)'
+                  : 'Modo somente dados internos do app (clique para reativar pesquisa na internet)'
+              }
+              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-all cursor-pointer ${
+                webSearchEnabled
+                  ? 'bg-sky-950/60 text-sky-200 border-sky-500/40 hover:bg-sky-900/60'
+                  : 'bg-slate-900 text-slate-400 border-slate-700/80 hover:text-slate-200'
+              }`}
+            >
+              <Globe className={`h-3.5 w-3.5 ${webSearchEnabled ? 'text-sky-400' : 'text-slate-500'}`} />
+              <span>{webSearchEnabled ? 'Web: Auto' : 'Somente App'}</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setIsLiveOpen(true)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-500/40 text-emerald-200 text-[11px] font-semibold cursor-pointer transition-colors"
+            title="Conversar por voz ao vivo em tempo real com o Skywalker"
+          >
+            <AudioLines className="h-3.5 w-3.5 text-emerald-400" />
+            <span>Conversar ao Vivo</span>
+          </button>
+        </div>
+
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -1844,7 +2202,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
           <div className="relative w-full">
             <textarea
               ref={inputRef}
-              rows={4}
+              rows={3}
               value={inputMessage}
               onChange={(e) => setInputMessage(e.target.value)}
               onKeyDown={(e) => {
@@ -1854,11 +2212,15 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
                 }
               }}
               disabled={isLoading}
-              placeholder={attachments.length > 0 ? "Adicione instruções sobre o anexo/áudio ou pressione Enter para o Skywalker analisar..." : "Pergunte ao Skywalker, grave um áudio, peça um relatório em PDF/CSV ou anexe fotos/documentos..."}
-              className="w-full min-h-[96px] sm:min-h-[108px] max-h-56 px-4 py-3 pr-36 rounded-xl bg-slate-900 border border-slate-700/80 text-white placeholder-slate-500 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500/50 focus:border-cyan-500 transition-all font-sans resize-y leading-relaxed scrollbar-thin shadow-inner"
+              placeholder={
+                attachments.length > 0
+                  ? 'Adicione instruções sobre o anexo/áudio ou pressione Enter para o Skywalker analisar...'
+                  : 'Pergunte sobre o caixa, frota, peça uma pesquisa na internet cruzada com suas finanças ou inicie a voz ao vivo...'
+              }
+              className="w-full min-h-[84px] sm:min-h-[96px] max-h-56 px-4 py-3 pr-40 rounded-xl bg-slate-900 border border-slate-700/80 text-white placeholder-slate-500 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500/50 focus:border-cyan-500 transition-all font-sans resize-y leading-relaxed scrollbar-thin shadow-inner"
             />
             
-            {/* Input Action Buttons (Microphone, Attachment & Send) */}
+            {/* Input Action Buttons (Microphone, Attachment, Live/Stop & Send) */}
             <div className="absolute right-2.5 bottom-3 flex items-center gap-1.5">
               <button
                 type="button"
@@ -1869,7 +2231,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
                     ? 'bg-rose-600 hover:bg-rose-500 text-white border-rose-400 animate-pulse'
                     : 'bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-rose-400 border-slate-700'
                 }`}
-                title={isRecording ? "Parar gravação e enviar áudio para o Skywalker" : "Gravar comando de voz / áudio para o Skywalker"}
+                title={isRecording ? 'Parar gravação e enviar áudio para o Skywalker' : 'Gravar áudio para enviar no chat'}
               >
                 {isRecording ? <Square className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
               </button>
@@ -1884,45 +2246,64 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
                 <Paperclip className="h-4 w-4" />
               </button>
 
-              <button
-                type="submit"
-                disabled={(!inputMessage.trim() && attachments.length === 0) || isLoading}
-                className="p-2.5 bg-gradient-to-r from-cyan-500 to-brand-500 hover:from-cyan-400 hover:to-brand-400 disabled:opacity-40 disabled:hover:from-cyan-500 text-white rounded-xl transition-all cursor-pointer shadow-md disabled:cursor-not-allowed flex items-center justify-center"
-                title="Enviar mensagem para Skywalker (Enter)"
-              >
-                <Send className="h-4 w-4" />
-              </button>
+              {isLoading ? (
+                <button
+                  type="button"
+                  onClick={handleStopStreaming}
+                  className="p-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl transition-all cursor-pointer shadow-md flex items-center justify-center"
+                  title="Interromper resposta em andamento"
+                >
+                  <StopCircle className="h-4 w-4" />
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!inputMessage.trim() && attachments.length === 0}
+                  className="p-2.5 bg-gradient-to-r from-cyan-500 to-brand-500 hover:from-cyan-400 hover:to-brand-400 disabled:opacity-40 disabled:hover:from-cyan-500 text-white rounded-xl transition-all cursor-pointer shadow-md disabled:cursor-not-allowed flex items-center justify-center"
+                  title="Enviar mensagem para Skywalker (Enter)"
+                >
+                  <Send className="h-4 w-4" />
+                </button>
+              )}
             </div>
           </div>
           <div className="flex items-center justify-between text-[10px] text-slate-500 px-1 font-mono">
-            <span>Pressione <strong className="text-slate-400 font-bold">Enter</strong> para enviar • <strong className="text-slate-400 font-bold">Microfone</strong> para enviar áudio • Arraste arquivos para anexar</span>
-            <span className="hidden sm:inline">Suporta Voz/Áudio, Relatórios em PDF/CSV/TXT/JSON, Fotos e Documentos</span>
+            <span>
+              <strong className="text-slate-400 font-bold">Enter</strong> envia •{' '}
+              <strong className="text-slate-400 font-bold">Ao Vivo</strong> conversa por voz em tempo real • Arraste bordas para redimensionar
+            </span>
+            <span className="hidden md:inline">Dados do App + Pesquisa Web + Relatórios PDF/CSV</span>
           </div>
         </form>
       </div>
 
-      {/* 5. INTERACTIVE MOUSE RESIZE HANDLE BAR & CORNER GRIP */}
+      {/* 5. INTERACTIVE 2D RESIZE HANDLE BAR & CORNER GRIP */}
       {!isFullscreen && (
         <div
-          onMouseDown={startResizing}
-          onTouchStart={startResizing}
-          title="Clique e arraste com o mouse para redimensionar a altura da janela do chat"
+          onMouseDown={(e) => startResizing(e, 'vertical')}
+          onTouchStart={(e) => startResizing(e, 'vertical')}
+          title="Arraste para redimensionar a altura (ou arraste as bordas laterais / canto para ajustar largura e altura)"
           className={`relative group h-6 bg-slate-950 border-t border-slate-800/80 cursor-ns-resize flex items-center justify-center gap-2 transition-all select-none shrink-0 ${
             isResizing ? 'bg-cyan-950/70 border-cyan-500/60' : 'hover:bg-cyan-950/40 hover:border-slate-700'
           }`}
         >
           <div className="w-8 h-1 rounded-full bg-slate-700 group-hover:bg-cyan-400 transition-colors" />
           <span className="text-[9px] text-slate-400 group-hover:text-cyan-300 font-mono tracking-widest uppercase transition-colors flex items-center gap-1.5 font-bold">
-            ↕ Arraste com o mouse para Redimensionar {isResizing && <span className="text-cyan-400 bg-cyan-950 px-1.5 py-0.2 rounded border border-cyan-500/40">({chatHeight}px)</span>}
+            ↕↔ Arraste bordas ou canto para redimensionar
+            {isResizing && (
+              <span className="text-cyan-400 bg-cyan-950 px-1.5 py-0.2 rounded border border-cyan-500/40">
+                {widthPreset === 'custom' ? `${chatWidth}×${chatHeight}px` : `${chatHeight}px`}
+              </span>
+            )}
           </span>
           <div className="w-8 h-1 rounded-full bg-slate-700 group-hover:bg-cyan-400 transition-colors" />
 
-          {/* Bottom-right corner grip */}
+          {/* Bottom-right 2D corner grip (resizes width + height simultaneously) */}
           <div
-            onMouseDown={startResizing}
-            onTouchStart={startResizing}
-            title="Arraste para redimensionar"
-            className="absolute right-2 bottom-1 w-4 h-4 cursor-se-resize flex flex-col justify-end items-end gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity"
+            onMouseDown={(e) => startResizing(e, 'corner')}
+            onTouchStart={(e) => startResizing(e, 'corner')}
+            title="Arraste para redimensionar largura e altura simultaneamente"
+            className="absolute right-2 bottom-1 w-4 h-4 cursor-nwse-resize flex flex-col justify-end items-end gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity"
           >
             <div className="w-3 h-0.5 bg-cyan-400/80 rounded-full" />
             <div className="w-2 h-0.5 bg-cyan-400/80 rounded-full" />
@@ -1933,7 +2314,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
 
       {/* Fullscreen Image Preview Modal */}
       {selectedPreviewImage && (
-        <div 
+        <div
           onClick={() => setSelectedPreviewImage(null)}
           className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
         >
@@ -1949,15 +2330,24 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <img 
-              src={selectedPreviewImage} 
-              alt="Anexo ampliado" 
-              className="max-h-[75vh] w-auto max-w-full rounded-lg object-contain mx-auto" 
+            <img
+              src={selectedPreviewImage}
+              alt="Anexo ampliado"
+              className="max-h-[75vh] w-auto max-w-full rounded-lg object-contain mx-auto"
             />
           </div>
         </div>
       )}
 
+      {/* Immersive Gemini Live Voice Overlay */}
+      <SkywalkerLiveOverlay
+        isOpen={isLiveOpen}
+        onClose={() => setIsLiveOpen(false)}
+        liveData={buildCompactLiveData()}
+        onExecuteLiveAction={handleExecuteLiveAction}
+        onCommitTurnToChat={handleCommitLiveTurn}
+        showNotification={showNotification}
+      />
     </div>
   );
 };
