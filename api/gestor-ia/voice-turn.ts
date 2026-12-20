@@ -18,21 +18,43 @@ export default async function handler(req: any, res: any) {
     return res.status(405).json({ error: "Method not allowed. Use POST." });
   }
 
-  let serverData: any = null;
   try {
-    const hasClientData =
-      req.body &&
-      typeof req.body === "object" &&
-      req.body.liveData &&
-      Array.isArray(req.body.liveData.vehicles);
-    if (!hasClientData && process.env.MONGODB_URI) {
-      const connected = await connectToDatabase();
-      if (connected) {
-        const loaded = await safeLoadFromMongo();
-        if (loaded.found) serverData = loaded.data;
-      }
+    let body = req.body;
+    if (typeof body === "string") {
+      try {
+        body = JSON.parse(body);
+        req.body = body;
+      } catch {}
     }
-  } catch {}
 
-  return handleSkywalkerVoiceTurn(req, res, () => serverData);
+    const stage = typeof body?.stage === "string" ? body.stage : "all";
+    const needsDb = stage !== "transcribe" && stage !== "speak";
+
+    let serverData: any = null;
+    if (needsDb) {
+      try {
+        const hasClientData =
+          body &&
+          typeof body === "object" &&
+          body.liveData &&
+          Array.isArray(body.liveData.vehicles);
+        if (!hasClientData && process.env.MONGODB_URI) {
+          const connected = await connectToDatabase();
+          if (connected) {
+            const loaded = await safeLoadFromMongo();
+            if (loaded.found) serverData = loaded.data;
+          }
+        }
+      } catch {}
+    }
+
+    return await handleSkywalkerVoiceTurn(req, res, () => serverData);
+  } catch (err: any) {
+    console.error("[Vercel voice-turn fatal error]:", err);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        error: `Erro interno na função de voz: ${err?.message || String(err)}`,
+      });
+    }
+  }
 }

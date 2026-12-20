@@ -325,7 +325,7 @@ async function startServer() {
   }
 
   const httpServer = http.createServer(app);
-  attachSkywalkerLiveWebSocket(httpServer, () => memoryCache);
+  await attachSkywalkerLiveWebSocket(httpServer, () => memoryCache);
 
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);

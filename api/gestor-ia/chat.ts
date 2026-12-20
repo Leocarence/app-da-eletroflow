@@ -18,21 +18,41 @@ export default async function handler(req: any, res: any) {
     return res.status(405).json({ error: "Method not allowed. Use POST." });
   }
 
-  let serverData: any = null;
   try {
-    const hasClientData =
-      req.body &&
-      typeof req.body === "object" &&
-      ((req.body.liveData && Array.isArray(req.body.liveData.vehicles)) ||
-        (req.body.context && Array.isArray(req.body.context.vehicles)));
-    if (!hasClientData && process.env.MONGODB_URI) {
-      const connected = await connectToDatabase();
-      if (connected) {
-        const loaded = await safeLoadFromMongo();
-        if (loaded.found) serverData = loaded.data;
-      }
+    let body = req.body;
+    if (typeof body === "string") {
+      try {
+        body = JSON.parse(body);
+        req.body = body;
+      } catch {}
     }
-  } catch {}
 
-  return handleSkywalkerChatStream(req, res, () => serverData);
+    let serverData: any = null;
+    try {
+      const hasClientData =
+        body &&
+        typeof body === "object" &&
+        ((body.liveData && Array.isArray(body.liveData.vehicles)) ||
+          (body.context && Array.isArray(body.context.vehicles)));
+      if (!hasClientData && process.env.MONGODB_URI) {
+        const connected = await connectToDatabase();
+        if (connected) {
+          const loaded = await safeLoadFromMongo();
+          if (loaded.found) serverData = loaded.data;
+        }
+      }
+    } catch {}
+
+    return await handleSkywalkerChatStream(req, res, () => serverData);
+  } catch (err: any) {
+    console.error("[Vercel chat fatal error]:", err);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        reply: `Erro interno no Gestor IA: ${err?.message || String(err)}`,
+        functionCalls: [],
+        sources: [],
+        errorNotice: true,
+      });
+    }
+  }
 }

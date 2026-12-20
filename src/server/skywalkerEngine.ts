@@ -1,6 +1,6 @@
 import type http from "http";
 import type { Request, Response } from "express";
-import { WebSocketServer, WebSocket } from "ws";
+import type { WebSocket as WsSocket } from "ws";
 import {
   Behavior,
   GoogleGenAI,
@@ -1695,10 +1695,11 @@ function summarizeWriteAction(name: string, args: Record<string, any>): string {
   }
 }
 
-export function attachSkywalkerLiveWebSocket(
+export async function attachSkywalkerLiveWebSocket(
   httpServer: http.Server,
   getServerCache: () => any
 ) {
+  const { WebSocketServer, WebSocket } = await import("ws");
   // Disable perMessageDeflate to prevent iOS Safari / WebKit 1006 frame drops behind Cloud Run proxies
   const wss = new WebSocketServer({
     noServer: true,
@@ -1715,7 +1716,7 @@ export function attachSkywalkerLiveWebSocket(
     }
   });
 
-  wss.on("connection", (clientWs: WebSocket) => {
+  wss.on("connection", (clientWs: WsSocket) => {
     let liveSession: any = null;
     let isSessionReady = false;
     let isClientClosed = false;
@@ -2207,9 +2208,11 @@ export async function handleSkywalkerVoiceTurn(
     }
 
     const {
+      stage = "all",
       audioBase64,
       audioMimeType = "audio/wav",
       textOverride,
+      text,
       voiceName = "Charon",
       history = [],
       liveData,
@@ -2227,25 +2230,21 @@ export async function handleSkywalkerVoiceTurn(
 
     const safeVoice = ALLOWED_VOICES.has(String(voiceName)) ? String(voiceName) : "Charon";
 
-    // Handle direct UI Confirm/Cancel button tap without needing another LLM turn
-    if (confirmDecision && pendingConfirmation) {
-      const approved = Boolean(confirmDecision.approved);
-      const replyText = approved
-        ? `Perfeito, ação confirmada e executada: ${pendingConfirmation.summary}.`
-        : `Tudo bem, cancelei a ação: ${pendingConfirmation.summary}. Nada foi alterado.`;
-
-      let ttsAudioBase64: string | null = null;
+    const synthesizeSpeechWav = async (
+      spokenText: string,
+      style = "Voz executiva natural em Português do Brasil, clara, objetiva e fluida"
+    ): Promise<string | null> => {
       try {
         const ttsInteraction: any = await audioAi.interactions.create({
           model: "gemini-3.8-flash-lite-tts",
           input: [
             {
               type: "text",
-              text: sanitizeTextForSpeech(replyText).slice(0, 1200),
+              text: sanitizeTextForSpeech(spokenText).slice(0, 1800),
               annotations: [
                 {
                   type: "speech_metadata",
-                  style: "Voz executiva natural em Português do Brasil, clara, objetiva e cordial",
+                  style,
                 },
               ],
             },
@@ -2256,10 +2255,40 @@ export async function handleSkywalkerVoiceTurn(
           },
           store: false,
         } as any);
-        ttsAudioBase64 = ttsInteraction.output_audio?.data || null;
+        return ttsInteraction.output_audio?.data || null;
       } catch (ttsErr) {
-        console.warn("[Skywalker VoiceTurn Confirm TTS Warning]:", ttsErr);
+        console.warn("[Skywalker VoiceTurn TTS Warning]:", ttsErr);
+        return null;
       }
+    };
+
+    // FAST STAGE 3: TTS ONLY (~1.5s, tiny payload, never times out on Vercel)
+    if (stage === "speak") {
+      const targetText = typeof text === "string" ? text.trim() : "";
+      if (!targetText) {
+        return res.status(200).json({ audioBase64: null, audioMimeType: "audio/wav" });
+      }
+      const ttsAudioBase64 = await synthesizeSpeechWav(targetText);
+      return res.status(200).json({
+        audioBase64: ttsAudioBase64,
+        audioMimeType: "audio/wav",
+      });
+    }
+
+    // Handle direct UI Confirm/Cancel button tap without needing another LLM turn
+    if (confirmDecision && pendingConfirmation) {
+      const approved = Boolean(confirmDecision.approved);
+      const replyText = approved
+        ? `Perfeito, ação confirmada e executada: ${pendingConfirmation.summary}.`
+        : `Tudo bem, cancelei a ação: ${pendingConfirmation.summary}. Nada foi alterado.`;
+
+      const ttsAudioBase64 =
+        stage === "reason"
+          ? null
+          : await synthesizeSpeechWav(
+              replyText,
+              "Voz executiva natural em Português do Brasil, clara, objetiva e cordial"
+            );
 
       return res.status(200).json({
         silent: false,
@@ -2312,14 +2341,23 @@ export async function handleSkywalkerVoiceTurn(
         userText = rawTranscript;
       } catch (transErr: any) {
         console.error("[Skywalker VoiceTurn Transcribe Error]:", transErr);
+        const detail = transErr?.message ? ` (${String(transErr.message).slice(0, 120)})` : "";
         return res.status(502).json({
-          error: "Não consegui transcrever o áudio. Tente falar novamente.",
+          error: `Não consegui transcrever o áudio${detail}`,
         });
       }
     }
 
     if (!userText) {
       return res.status(200).json({ silent: true });
+    }
+
+    // FAST STAGE 1: TRANSCRIBE ONLY (~1.5s, returns immediately so user sees transcript on screen!)
+    if (stage === "transcribe") {
+      return res.status(200).json({
+        silent: false,
+        userText,
+      });
     }
 
     // 2. Reason with Eletroflow data + on-demand tools + Google Search via Interactions API
@@ -2504,33 +2542,23 @@ ${executiveSnapshot}`;
 
     const spokenReply = sanitizeTextForSpeech(replyText || "Entendido. Como posso ajudar agora?");
 
-    // 3. Synthesize spoken voice audio via gemini-3.8-flash-lite-tts (v1beta, unary WAV)
-    let ttsAudioBase64: string | null = null;
-    try {
-      const ttsInteraction: any = await audioAi.interactions.create({
-        model: "gemini-3.8-flash-lite-tts",
-        input: [
-          {
-            type: "text",
-            text: spokenReply.slice(0, 1800),
-            annotations: [
-              {
-                type: "speech_metadata",
-                style: "Voz executiva natural em Português do Brasil, clara, objetiva e fluida",
-              },
-            ],
-          },
-        ],
-        response_format: { type: "audio" },
-        generation_config: {
-          speech_config: [{ language: "pt-BR", voice: safeVoice }],
-        },
-        store: false,
-      } as any);
-      ttsAudioBase64 = ttsInteraction.output_audio?.data || null;
-    } catch (ttsErr) {
-      console.warn("[Skywalker VoiceTurn TTS Warning]:", ttsErr);
+    // FAST STAGE 2: REASON ONLY (~2-4s, skips TTS here so client shows answer immediately & calls stage:'speak')
+    if (stage === "reason") {
+      return res.status(200).json({
+        silent: false,
+        userText,
+        replyText: spokenReply,
+        audioBase64: null,
+        audioMimeType: "audio/wav",
+        sources: Array.from(sourcesMap.values()),
+        confirmationRequest: newConfirmationRequest,
+        confirmationCleared,
+        executedAction,
+      });
     }
+
+    // 3. Synthesize spoken voice audio via gemini-3.8-flash-lite-tts (v1beta, unary WAV)
+    const ttsAudioBase64 = await synthesizeSpeechWav(spokenReply);
 
     return res.status(200).json({
       silent: false,

@@ -470,6 +470,9 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
         httpAudioElRef.current.currentTime = 0;
       } catch {}
     }
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {}
     if (audioCtxRef.current) {
       nextStartTimeRef.current = audioCtxRef.current.currentTime;
     } else {
@@ -761,6 +764,9 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
     if (isClosingIntentionallyRef.current) return;
 
     clearAudioPlaybackQueue();
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {}
     if (httpAbortRef.current) {
       try {
         httpAbortRef.current.abort();
@@ -775,42 +781,120 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
     setErrorMessage(null);
     setStatus('thinking');
     setStatusDetail(
-      confirmDecision ? 'Processando confirmação...' : 'Ouvindo e analisando sua fala...'
+      confirmDecision ? 'Processando confirmação...' : 'Transcrevendo sua fala...'
     );
 
-    try {
+    const postVoiceStage = async (payload: Record<string, any>) => {
       const response = await fetch('/api/gestor-ia/voice-turn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({
+        body: JSON.stringify(payload),
+      });
+      const rawText = await response.text();
+      let data: any = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = {};
+      }
+      if (!response.ok) {
+        const snippet =
+          !data?.error && rawText && !rawText.trim().startsWith('<')
+            ? ` — ${rawText.trim().slice(0, 90)}`
+            : '';
+        throw new Error(
+          data?.error ||
+            `Erro no servidor de voz (HTTP ${response.status}${snippet}).`
+        );
+      }
+      return data;
+    };
+
+    const speakWithBrowserFallback = (textToSpeak: string) => {
+      try {
+        if (!textToSpeak || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+          httpBusyRef.current = false;
+          setStatus('listening');
+          setStatusDetail('Ouvindo você...');
+          return;
+        }
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(textToSpeak);
+        utter.lang = 'pt-BR';
+        utter.rate = 1.05;
+        setStatus('speaking');
+        setStatusDetail('Skywalker respondendo...');
+        utter.onend = () => {
+          httpBusyRef.current = false;
+          if (!isClosingIntentionallyRef.current) {
+            setStatus('listening');
+            setStatusDetail('Ouvindo você...');
+          }
+        };
+        utter.onerror = () => {
+          httpBusyRef.current = false;
+          if (!isClosingIntentionallyRef.current) {
+            setStatus('listening');
+            setStatusDetail('Ouvindo você...');
+          }
+        };
+        window.speechSynthesis.speak(utter);
+      } catch {
+        httpBusyRef.current = false;
+        setStatus('listening');
+        setStatusDetail('Ouvindo você...');
+      }
+    };
+
+    try {
+      let transcribedText = '';
+
+      // STAGE 1: Fast Audio Transcription (~1.5s, tiny payload)
+      if (!confirmDecision && audioBase64) {
+        const tData = await postVoiceStage({
+          stage: 'transcribe',
           audioBase64,
           audioMimeType: 'audio/wav',
-          voiceName: voiceNameRef.current,
-          history: httpHistoryRef.current.slice(-8),
-          liveData: trimLiveDataForWs(liveDataRef.current),
-          pendingConfirmation: pendingConfirmationRef.current,
-          confirmDecision: confirmDecision || null,
-        }),
+        });
+        if (isClosingIntentionallyRef.current) return;
+
+        if (tData.silent || !tData.userText) {
+          httpBusyRef.current = false;
+          setStatus('listening');
+          setStatusDetail('Ouvindo você...');
+          return;
+        }
+
+        transcribedText = String(tData.userText).trim();
+        setUserCaption(transcribedText);
+        setStatusDetail('Skywalker consultando dados...');
+      }
+
+      // STAGE 2: Reasoning + Eletroflow Tools + Google Search (~2-4s, no audio payload)
+      const rData = await postVoiceStage({
+        stage: 'reason',
+        textOverride: transcribedText || undefined,
+        voiceName: voiceNameRef.current,
+        history: httpHistoryRef.current.slice(-8),
+        liveData: trimLiveDataForWs(liveDataRef.current),
+        pendingConfirmation: pendingConfirmationRef.current,
+        confirmDecision: confirmDecision || null,
       });
 
       if (isClosingIntentionallyRef.current) return;
 
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(data?.error || 'Falha temporária ao processar áudio.');
-      }
-
-      if (data.silent) {
+      if (rData.silent) {
         httpBusyRef.current = false;
         setStatus('listening');
         setStatusDetail('Ouvindo você...');
         return;
       }
 
-      const uText = typeof data.userText === 'string' ? data.userText.trim() : '';
-      const mText = typeof data.replyText === 'string' ? data.replyText.trim() : '';
-      const sources: LiveWebSource[] = Array.isArray(data.sources) ? data.sources : [];
+      const uText =
+        (typeof rData.userText === 'string' && rData.userText.trim()) || transcribedText;
+      const mText = typeof rData.replyText === 'string' ? rData.replyText.trim() : '';
+      const sources: LiveWebSource[] = Array.isArray(rData.sources) ? rData.sources : [];
 
       if (uText) setUserCaption(uText);
       if (mText) setModelCaption(mText);
@@ -818,28 +902,28 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
         setLiveSources(sources);
       }
 
-      if (data.confirmationCleared) {
+      if (rData.confirmationCleared) {
         setPendingConfirmation(null);
       }
-      if (data.confirmationRequest) {
-        setPendingConfirmation(data.confirmationRequest);
+      if (rData.confirmationRequest) {
+        setPendingConfirmation(rData.confirmationRequest);
       }
 
       const executedActions: LiveExecutedAction[] = [];
-      if (data.executedAction && data.executedAction.name) {
+      if (rData.executedAction && rData.executedAction.name) {
         setPendingConfirmation(null);
         try {
           onExecuteLiveActionRef.current(
-            data.executedAction.name,
-            data.executedAction.args || {}
+            rData.executedAction.name,
+            rData.executedAction.args || {}
           );
           executedActions.push({
-            name: data.executedAction.name,
-            args: data.executedAction.args || {},
-            summary: data.executedAction.summary || data.executedAction.name,
+            name: rData.executedAction.name,
+            args: rData.executedAction.args || {},
+            summary: rData.executedAction.summary || rData.executedAction.name,
           });
           showNotificationRef.current(
-            `✓ Confirmado por voz: ${data.executedAction.summary || data.executedAction.name}`,
+            `✓ Confirmado por voz: ${rData.executedAction.summary || rData.executedAction.name}`,
             'success'
           );
         } catch (err) {
@@ -866,8 +950,29 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
         }
       }
 
-      if (typeof data.audioBase64 === 'string' && data.audioBase64.length > 100) {
-        await playWavAudio(data.audioBase64);
+      // STAGE 3: Fast TTS Synthesis (~1.5s, falls back gracefully to device pt-BR voice if unavailable)
+      if (mText) {
+        setStatusDetail('Gerando voz do Skywalker...');
+        let ttsAudioBase64: string | null = null;
+        try {
+          const sData = await postVoiceStage({
+            stage: 'speak',
+            text: mText,
+            voiceName: voiceNameRef.current,
+          });
+          if (isClosingIntentionallyRef.current) return;
+          if (typeof sData.audioBase64 === 'string' && sData.audioBase64.length > 100) {
+            ttsAudioBase64 = sData.audioBase64;
+          }
+        } catch (ttsErr) {
+          console.warn('[Skywalker Live HTTP TTS Fallback]:', ttsErr);
+        }
+
+        if (ttsAudioBase64) {
+          await playWavAudio(ttsAudioBase64);
+        } else {
+          speakWithBrowserFallback(mText);
+        }
       } else {
         httpBusyRef.current = false;
         setStatus('listening');
