@@ -7,8 +7,8 @@ let connectPromise: Promise<boolean> | null = null;
 const RETRY_COOLDOWN_MS = 3000;
 const MAX_SNAPSHOTS = 20;
 
-// One-time atomic browser cache restoration token — automatically disarms itself in MongoDB after 1 successful restore
-export const ONE_TIME_CACHE_RESTORE_ID = "cache_restore_2026_12_19_v1";
+// One-time atomic browser cache restoration token — empty string = normal operation mode
+export const ONE_TIME_CACHE_RESTORE_ID = "";
 
 /**
  * Returns connection diagnostics and status.

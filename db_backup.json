@@ -7,11 +7,37 @@
       "weeklyRate": 1300,
       "depositValue": 2600,
       "status": "rented",
-      "mileage": 29000,
-      "mileageDate": "2026-07-16",
+      "mileage": 49000,
+      "mileageDate": "2026-11-11",
       "estimatedValue": 110000,
       "estimatedValueDate": "2026-06-20",
-      "acquisitionDate": "2026-03-22"
+      "acquisitionDate": "2026-03-22",
+      "monthlyMileages": {
+        "2026-11": 49000
+      },
+      "mileageHistory": [
+        {
+          "id": "ml_ks2271e61",
+          "mileage": 49000,
+          "date": "2026-11-11",
+          "source": "Ajuste de Quilometragem",
+          "notes": "Atualização/Aferição realizada no painel do veículo."
+        },
+        {
+          "id": "ml_m_v4kzhljcw",
+          "mileage": 49000,
+          "date": "2026-11-01",
+          "source": "Fechamento 2026-11",
+          "notes": "Aferição mensal fechamento do mês de 2026-11."
+        },
+        {
+          "id": "ml_init_cwk5bub1i",
+          "mileage": 29000,
+          "date": "2026-07-16",
+          "source": "Registro Retroativo",
+          "notes": "Quilometragem inicial registrada."
+        }
+      ]
     },
     {
       "brandModel": "BYD DOLPHIN MINI AZUL ",
@@ -22,9 +48,35 @@
       "id": "v_wl8jpgood",
       "estimatedValue": 110000,
       "estimatedValueDate": "2026-06-20",
-      "mileageDate": "2026-07-10",
+      "mileageDate": "2026-11-11",
       "acquisitionDate": "2026-06-03",
-      "mileage": 4700
+      "mileage": 30000,
+      "monthlyMileages": {
+        "2026-11": 30000
+      },
+      "mileageHistory": [
+        {
+          "id": "ml_rri9jd7yf",
+          "mileage": 30000,
+          "date": "2026-11-11",
+          "source": "Ajuste de Quilometragem",
+          "notes": "Atualização/Aferição realizada no painel do veículo."
+        },
+        {
+          "id": "ml_m_u0jhvc3g2",
+          "mileage": 30000,
+          "date": "2026-11-01",
+          "source": "Fechamento 2026-11",
+          "notes": "Aferição mensal fechamento do mês de 2026-11."
+        },
+        {
+          "id": "ml_init_3f8n3zb4u",
+          "mileage": 4700,
+          "date": "2026-07-10",
+          "source": "Registro Retroativo",
+          "notes": "Quilometragem inicial registrada."
+        }
+      ]
     }
   ],
   "rentals": [
@@ -992,7 +1044,7 @@
     {
       "type": "despesa",
       "value": 1769,
-      "date": "2026-11-10",
+      "date": "2026-10-27",
       "category": "consórcio - aquisição",
       "description": "",
       "status": "pending",
@@ -1001,8 +1053,8 @@
     {
       "type": "despesa",
       "value": 1692.13,
-      "date": "2026-11-10",
-      "category": "Manutenção",
+      "date": "2026-10-27",
+      "category": "Consórcio - Aquisição",
       "description": "",
       "status": "pending",
       "id": "t_man_0ldl2iqhv"
@@ -1033,6 +1085,348 @@
       "vehicleId": "v_dolphin",
       "category": "Manutenção",
       "description": "Troca da Barra Estabilizadora / Alinhamento / montagem de 2 pneus novos / rodízio dos demais Pneus (Placa: TYU-0E16)"
+    },
+    {
+      "id": "t_auto_fe_fe_i02xxrm1y_p5",
+      "date": "2026-10-21",
+      "type": "despesa",
+      "value": 1060.85,
+      "category": "Financiamento",
+      "description": "Financiamento - Parc. 5/60 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_wl8jpgood"
+    },
+    {
+      "id": "t_quick_rent_laqiwzkd5",
+      "date": "2026-10-20",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR"
+    },
+    {
+      "id": "t_quick_rent_th2u9347i",
+      "date": "2026-10-22",
+      "type": "receita",
+      "value": 878.55,
+      "vehicleId": "v_dolphin",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles"
+    },
+    {
+      "id": "t_quick_rent_x6o3o18n9",
+      "date": "2026-10-27",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR"
+    },
+    {
+      "id": "t_quick_rent_x2r8m4hlm",
+      "date": "2026-10-29",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_dolphin",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles"
+    },
+    {
+      "id": "t_quick_rent_easqqnkec",
+      "date": "2026-11-03",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR"
+    },
+    {
+      "id": "t_quick_rent_qizxdqjpc",
+      "date": "2026-11-05",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_dolphin",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles",
+      "status": "pending"
+    },
+    {
+      "id": "t_auto_fe_fe_6d0n1er8r_p5",
+      "date": "2026-11-10",
+      "type": "despesa",
+      "value": 790,
+      "category": "Seguro",
+      "description": "Seguro - Parc. 5/7 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_dolphin"
+    },
+    {
+      "id": "t_auto_fe_fe_amgyexsv4_p2",
+      "date": "2026-11-10",
+      "type": "despesa",
+      "value": 1054.5,
+      "category": "Revisão de 40mil",
+      "description": "Revisão de 40mil - Parc. 2/2 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_dolphin"
+    },
+    {
+      "id": "t_auto_fe_fe_6vcsx5ad2_p2",
+      "date": "2026-11-10",
+      "type": "despesa",
+      "value": 399,
+      "category": "PNEUS - 02",
+      "description": "PNEUS - 02 - Parc. 2/2 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_dolphin"
+    },
+    {
+      "id": "t_quick_rent_gvvr3bxon",
+      "date": "2026-11-10",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR"
+    },
+    {
+      "id": "t_quick_rent_je5dnr3e0",
+      "date": "2026-11-12",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_dolphin",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles"
+    },
+    {
+      "type": "despesa",
+      "value": 23000,
+      "date": "2026-11-13",
+      "category": "AQUISIÇÃO - LANCE CONSÓRCIO",
+      "description": "",
+      "status": "pending",
+      "id": "t_man_lrw2z0qjs"
+    },
+    {
+      "id": "t_auto_fe_fe_j4qhlhsbr_p3",
+      "date": "2026-11-15",
+      "type": "despesa",
+      "value": 158.8,
+      "category": "Financiamento",
+      "description": "Financiamento - Parc. 3/10 (Efetivada Automaticamente no Vencimento)"
+    },
+    {
+      "id": "t_auto_fe_fe_1zbr3vzg2_p3",
+      "date": "2026-11-15",
+      "type": "despesa",
+      "value": 85.37,
+      "category": "Financiamento",
+      "description": "Financiamento - Parc. 3/9 (Efetivada Automaticamente no Vencimento)"
+    },
+    {
+      "id": "t_auto_fe_fe_dmebxgzko_p5",
+      "date": "2026-11-16",
+      "type": "despesa",
+      "value": 1655.74,
+      "category": "Financiamento",
+      "description": "Financiamento - Parc. 5/32 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_dolphin"
+    },
+    {
+      "id": "t_quick_rent_rb671zqc6",
+      "date": "2026-11-17",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR",
+      "status": "pending"
+    },
+    {
+      "id": "t_auto_fe_fe_jk1zrjnkz_p1",
+      "date": "2026-11-15",
+      "type": "despesa",
+      "value": 300,
+      "category": "Seguro mensal",
+      "description": "Seguro mensal - Parc. 1/12 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_wl8jpgood"
+    },
+    {
+      "id": "t_quick_rent_mj4q3dcpt",
+      "date": "2026-11-19",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_dolphin",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles"
+    },
+    {
+      "id": "t_auto_fe_fe_i02xxrm1y_p6",
+      "date": "2026-11-21",
+      "type": "despesa",
+      "value": 1060.85,
+      "category": "Financiamento",
+      "description": "Financiamento - Parc. 6/60 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_wl8jpgood"
+    },
+    {
+      "id": "t_quick_maint_xennd18z0",
+      "date": "2026-11-18",
+      "type": "despesa",
+      "value": 290,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Manutenção",
+      "description": "Seguro (Placa: UJA-4F76)"
+    },
+    {
+      "id": "t_quick_rent_rb40dva56",
+      "date": "2026-11-24",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR"
+    },
+    {
+      "id": "t_quick_rent_e67y7guul",
+      "date": "2026-11-26",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_dolphin",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles"
+    },
+    {
+      "id": "t_quick_rent_xwgcmzb77",
+      "date": "2026-12-01",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR"
+    },
+    {
+      "id": "t_quick_rent_on4eovp1e",
+      "date": "2026-12-03",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_dolphin",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles"
+    },
+    {
+      "id": "t_quick_maint_gk2uo79jc",
+      "date": "2026-12-03",
+      "type": "despesa",
+      "value": 150,
+      "vehicleId": "v_dolphin",
+      "category": "Manutenção",
+      "description": "Colocar pneus novos - fazer rodízio - alinhar e balancear (Placa: TYU-0E16)"
+    },
+    {
+      "type": "despesa",
+      "value": 1810,
+      "date": "2026-12-10",
+      "category": "Consórcio - Aquisição",
+      "description": "Aquisição do terceiro veículo",
+      "status": "pending",
+      "id": "t_man_igux2pmd0"
+    },
+    {
+      "type": "despesa",
+      "value": 1731.92,
+      "date": "2026-12-10",
+      "category": "Consórcio - Aquisição ",
+      "description": "Aquisição do terceiro veículo",
+      "status": "pending",
+      "id": "t_man_o1zd35sce"
+    },
+    {
+      "id": "t_quick_rent_xp6xojccs",
+      "date": "2026-12-08",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR",
+      "status": "pending"
+    },
+    {
+      "id": "t_auto_fe_fe_6d0n1er8r_p6",
+      "date": "2026-12-10",
+      "type": "despesa",
+      "value": 790,
+      "category": "Seguro",
+      "description": "Seguro - Parc. 6/7 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_dolphin"
+    },
+    {
+      "id": "t_auto_fe_fe_hckh7kd4o_p1",
+      "date": "2026-12-10",
+      "type": "despesa",
+      "value": 415,
+      "category": "Manutenção ",
+      "description": "Manutenção  - Parc. 1/2 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_dolphin"
+    },
+    {
+      "id": "t_quick_rent_sc6kxmu07",
+      "date": "2026-12-10",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_dolphin",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles",
+      "status": "pending"
+    },
+    {
+      "id": "t_auto_fe_fe_j4qhlhsbr_p4",
+      "date": "2026-12-15",
+      "type": "despesa",
+      "value": 158.8,
+      "category": "Financiamento",
+      "description": "Financiamento - Parc. 4/10 (Efetivada Automaticamente no Vencimento)"
+    },
+    {
+      "id": "t_auto_fe_fe_1zbr3vzg2_p4",
+      "date": "2026-12-15",
+      "type": "despesa",
+      "value": 85.37,
+      "category": "Financiamento",
+      "description": "Financiamento - Parc. 4/9 (Efetivada Automaticamente no Vencimento)"
+    },
+    {
+      "id": "t_auto_fe_fe_jk1zrjnkz_p2",
+      "date": "2026-12-15",
+      "type": "despesa",
+      "value": 300,
+      "category": "Seguro mensal",
+      "description": "Seguro mensal - Parc. 2/12 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_wl8jpgood"
+    },
+    {
+      "id": "t_quick_rent_q56j2hr8h",
+      "date": "2026-12-15",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR"
+    },
+    {
+      "id": "t_auto_fe_fe_dmebxgzko_p6",
+      "date": "2026-12-16",
+      "type": "despesa",
+      "value": 1655.74,
+      "category": "Financiamento",
+      "description": "Financiamento - Parc. 6/32 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_dolphin"
+    },
+    {
+      "id": "t_quick_rent_ao2cbujrp",
+      "date": "2026-12-17",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_dolphin",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles"
     }
   ],
   "futureExpenses": [
@@ -1078,13 +1472,15 @@
           "id": "fei_d4ytw5sbi",
           "installmentNumber": 5,
           "dueDate": "2026-11-16",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_dmebxgzko_p5"
         },
         {
           "id": "fei_89mh3urpw",
           "installmentNumber": 6,
           "dueDate": "2026-12-16",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_dmebxgzko_p6"
         },
         {
           "id": "fei_myt59o1hj",
@@ -1286,13 +1682,15 @@
           "id": "fei_iln195fji",
           "installmentNumber": 5,
           "dueDate": "2026-11-10",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_6d0n1er8r_p5"
         },
         {
           "id": "fei_4qig6rzn6",
           "installmentNumber": 6,
           "dueDate": "2026-12-10",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_6d0n1er8r_p6"
         },
         {
           "id": "fei_jaatmtf2q",
@@ -1344,13 +1742,15 @@
           "id": "fei_drxepydwa",
           "installmentNumber": 5,
           "dueDate": "2026-10-21",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_i02xxrm1y_p5"
         },
         {
           "id": "fei_ehqvy8qo0",
           "installmentNumber": 6,
           "dueDate": "2026-11-21",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_i02xxrm1y_p6"
         },
         {
           "id": "fei_682m853kv",
@@ -1705,13 +2105,15 @@
           "id": "fei_e0t27pibs",
           "installmentNumber": 3,
           "dueDate": "2026-11-15",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_j4qhlhsbr_p3"
         },
         {
           "id": "fei_megruywi7",
           "installmentNumber": 4,
           "dueDate": "2026-12-15",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_j4qhlhsbr_p4"
         },
         {
           "id": "fei_50xafqnnn",
@@ -1778,13 +2180,15 @@
           "id": "fei_s0agot1dm",
           "installmentNumber": 3,
           "dueDate": "2026-11-15",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_1zbr3vzg2_p3"
         },
         {
           "id": "fei_dgirr2qh6",
           "installmentNumber": 4,
           "dueDate": "2026-12-15",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_1zbr3vzg2_p4"
         },
         {
           "id": "fei_bf1j6uhbi",
@@ -1839,7 +2243,8 @@
           "id": "fei_kuddrgi9b",
           "installmentNumber": 2,
           "dueDate": "2026-11-10",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_amgyexsv4_p2"
         }
       ]
     },
@@ -1864,6 +2269,118 @@
           "id": "fei_ezpuxet26",
           "installmentNumber": 2,
           "dueDate": "2026-11-10",
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_6vcsx5ad2_p2"
+        }
+      ]
+    },
+    {
+      "id": "fe_hckh7kd4o",
+      "description": "Compra de 02 pneus",
+      "category": "Manutenção ",
+      "value": 415,
+      "installmentsCount": 2,
+      "startDate": "2026-12-10",
+      "dueDay": 10,
+      "vehicleId": "v_dolphin",
+      "installments": [
+        {
+          "id": "fei_fuxr1dwkn",
+          "installmentNumber": 1,
+          "dueDate": "2026-12-10",
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_hckh7kd4o_p1"
+        },
+        {
+          "id": "fei_rd65a2iv3",
+          "installmentNumber": 2,
+          "dueDate": "2027-01-10",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "id": "fe_jk1zrjnkz",
+      "description": "",
+      "category": "Seguro mensal",
+      "value": 300,
+      "installmentsCount": 12,
+      "startDate": "2026-11-18",
+      "dueDay": 15,
+      "vehicleId": "v_wl8jpgood",
+      "installments": [
+        {
+          "id": "fei_bkiggwsi3",
+          "installmentNumber": 1,
+          "dueDate": "2026-11-15",
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_jk1zrjnkz_p1"
+        },
+        {
+          "id": "fei_1z5u6rokt",
+          "installmentNumber": 2,
+          "dueDate": "2026-12-15",
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_jk1zrjnkz_p2"
+        },
+        {
+          "id": "fei_tyrwdstsc",
+          "installmentNumber": 3,
+          "dueDate": "2027-01-15",
+          "status": "pending"
+        },
+        {
+          "id": "fei_8whpumrbx",
+          "installmentNumber": 4,
+          "dueDate": "2027-02-15",
+          "status": "pending"
+        },
+        {
+          "id": "fei_ygj4y0d47",
+          "installmentNumber": 5,
+          "dueDate": "2027-03-15",
+          "status": "pending"
+        },
+        {
+          "id": "fei_b7w4hgue3",
+          "installmentNumber": 6,
+          "dueDate": "2027-04-15",
+          "status": "pending"
+        },
+        {
+          "id": "fei_clzndyzmc",
+          "installmentNumber": 7,
+          "dueDate": "2027-05-15",
+          "status": "pending"
+        },
+        {
+          "id": "fei_bdlvsgj4p",
+          "installmentNumber": 8,
+          "dueDate": "2027-06-15",
+          "status": "pending"
+        },
+        {
+          "id": "fei_38h12q00i",
+          "installmentNumber": 9,
+          "dueDate": "2027-07-15",
+          "status": "pending"
+        },
+        {
+          "id": "fei_g2b76btwt",
+          "installmentNumber": 10,
+          "dueDate": "2027-08-15",
+          "status": "pending"
+        },
+        {
+          "id": "fei_1c3klcgd6",
+          "installmentNumber": 11,
+          "dueDate": "2027-09-15",
+          "status": "pending"
+        },
+        {
+          "id": "fei_m2i8j7ghh",
+          "installmentNumber": 12,
+          "dueDate": "2027-10-15",
           "status": "pending"
         }
       ]
@@ -1907,6 +2424,262 @@
     }
   ],
   "accessLogs": [
+    {
+      "id": "log_1797639215191_foch",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "18/12/2026, 21:13:35",
+      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1797528345650_t3e3",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "17/12/2026, 14:25:45",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1797420660112_uusd",
+      "userName": "Natasha",
+      "userEmail": "natashinhacamm@hotmail.com",
+      "userRole": "Administrador Pleno",
+      "timestamp": "16/12/2026, 08:31:00",
+      "deviceInfo": "Linux OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1797366706389_vksb",
+      "userName": "Natasha",
+      "userEmail": "natashinhacamm@hotmail.com",
+      "userRole": "Administrador Pleno",
+      "timestamp": "15/12/2026, 17:31:46",
+      "deviceInfo": "Linux OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1796996130275_qlby",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "11/12/2026, 10:35:30",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1796913459176_yuw9",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "10/12/2026, 11:37:39",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1796789734375_jtkb",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "09/12/2026, 01:15:34",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1796611135285_ckee",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "06/12/2026, 23:38:55",
+      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1796346579073_w7ke",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "03/12/2026, 22:09:39",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1796160752364_iedq",
+      "userName": "Natasha",
+      "userEmail": "natashinhacamm@hotmail.com",
+      "userRole": "Administrador Pleno",
+      "timestamp": "01/12/2026, 18:32:32",
+      "deviceInfo": "Linux OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1795744276483_hdk6",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "26/11/2026, 22:51:16",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1795548919349_raol",
+      "userName": "Natasha",
+      "userEmail": "natashinhacamm@hotmail.com",
+      "userRole": "Administrador Pleno",
+      "timestamp": "24/11/2026, 16:35:19",
+      "deviceInfo": "Linux OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1795276791355_8z0r",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "21/11/2026, 12:59:51",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1795130725402_i65q",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "19/11/2026, 20:25:25",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1795043823545_1wjp",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "18/11/2026, 20:17:03",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1795020467161_qw4f",
+      "userName": "Natasha",
+      "userEmail": "natashinhacamm@hotmail.com",
+      "userRole": "Administrador Pleno",
+      "timestamp": "18/11/2026, 13:47:47",
+      "deviceInfo": "Linux OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1795020244255_9rup",
+      "userName": "Natasha",
+      "userEmail": "natashinhacamm@hotmail.com",
+      "userRole": "Administrador Pleno",
+      "timestamp": "18/11/2026, 13:44:04",
+      "deviceInfo": "Linux OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1795020170102_jta0",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "18/11/2026, 13:42:50",
+      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1795020166653_0xed",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "18/11/2026, 13:42:46",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794836210400_9xrf",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "16/11/2026, 10:36:50",
+      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794785599176_v2e4",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "15/11/2026, 20:33:19",
+      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794587550283_9sak",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "13/11/2026, 13:32:30",
+      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794507955887_9u6y",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "12/11/2026, 15:25:55",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794432457775_ije4",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "11/11/2026, 18:27:37",
+      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794363869872_0zf4",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "10/11/2026, 23:24:29",
+      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794357761180_gyio",
+      "userName": "Natasha",
+      "userEmail": "natashinhacamm@hotmail.com",
+      "userRole": "Administrador Pleno",
+      "timestamp": "10/11/2026, 21:42:41",
+      "deviceInfo": "Linux OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794334142923_kssc",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "10/11/2026, 15:09:02",
+      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794320688975_y1rp",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "10/11/2026, 11:24:48",
+      "deviceInfo": "iOS Mobile (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794317555423_vtpm",
+      "userName": "Natasha",
+      "userEmail": "natashinhacamm@hotmail.com",
+      "userRole": "Administrador Pleno",
+      "timestamp": "10/11/2026, 10:32:35",
+      "deviceInfo": "Linux OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794249779267_uwmr",
+      "userName": "Natasha",
+      "userEmail": "natashinhacamm@hotmail.com",
+      "userRole": "Administrador Pleno",
+      "timestamp": "09/11/2026, 15:42:59",
+      "deviceInfo": "Linux OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794187735974_w5f2",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "08/11/2026, 22:28:55",
+      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
+    },
+    {
+      "id": "log_1794186285949_xkxy",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Desenvolvedor",
+      "timestamp": "08/11/2026, 22:04:45",
+      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
+    },
     {
       "id": "log_1792287891290_7yot",
       "userName": "Leo",
