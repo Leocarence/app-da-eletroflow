@@ -7,6 +7,9 @@ let connectPromise: Promise<boolean> | null = null;
 const RETRY_COOLDOWN_MS = 3000;
 const MAX_SNAPSHOTS = 20;
 
+// One-time atomic browser cache restoration token — automatically disarms itself in MongoDB after 1 successful restore
+export const ONE_TIME_CACHE_RESTORE_ID = "cache_restore_2026_12_19_v1";
+
 /**
  * Returns connection diagnostics and status.
  */
@@ -119,6 +122,10 @@ const EletroflowDataSchema = new Schema(
     version: {
       type: Number,
       default: 1,
+    },
+    lastCacheRestoreId: {
+      type: String,
+      default: "",
     },
     data: {
       type: Schema.Types.Mixed,
@@ -305,26 +312,81 @@ export function checkDataLossGuard(
   return { allowed: true };
 }
 
+export interface ServerDataSummary {
+  txCount: number;
+  vehiclesCount: number;
+  rentalsCount: number;
+  cashEstimate: number;
+  latestTxDate: string;
+}
+
+export function buildServerDataSummary(data: any): ServerDataSummary {
+  return {
+    txCount: Array.isArray(data?.transactions) ? data.transactions.length : 0,
+    vehiclesCount: Array.isArray(data?.vehicles) ? data.vehicles.length : 0,
+    rentalsCount: Array.isArray(data?.rentals) ? data.rentals.length : 0,
+    cashEstimate: estimateCashFromPayload(data),
+    latestTxDate: getLatestNonAutoTxDate(data),
+  };
+}
+
+function isAuthorizedAdminEmail(actorEmail: string, existingData: any): boolean {
+  const email = (actorEmail || "").trim().toLowerCase();
+  if (!email) return false;
+  if (email === "leojoex@hotmail.com" || email === "carenceveiculos@gmail.com") {
+    return true;
+  }
+  const existingUsers = Array.isArray(existingData?.users) ? existingData.users : [];
+  return existingUsers.some(
+    (u: any) =>
+      u &&
+      typeof u.email === "string" &&
+      u.email.trim().toLowerCase() === email &&
+      u.role === "admin"
+  );
+}
+
 export async function safeLoadFromMongo(): Promise<{
   found: boolean;
   data?: any;
   version: number;
   etag: string;
   updatedAt: string | null;
+  lastCacheRestoreId: string;
+  restorePending: boolean;
+  restoreId: string;
+  summary?: ServerDataSummary;
 }> {
   const doc = await EletroflowModel.findOne({ key: "eletroflow_data" }).maxTimeMS(8000).lean();
   if (!doc || !doc.data) {
-    return { found: false, version: 0, etag: computeDataEtag(0, null), updatedAt: null };
+    return {
+      found: false,
+      version: 0,
+      etag: computeDataEtag(0, null),
+      updatedAt: null,
+      lastCacheRestoreId: "",
+      restorePending: false,
+      restoreId: ONE_TIME_CACHE_RESTORE_ID,
+    };
   }
   const version = typeof doc.version === "number" && doc.version > 0 ? doc.version : 1;
   const updatedAt = doc.updatedAt ? new Date(doc.updatedAt) : new Date(0);
   const etag = computeDataEtag(version, updatedAt);
+  const lastCacheRestoreId =
+    typeof doc.lastCacheRestoreId === "string" ? doc.lastCacheRestoreId : "";
+  const restorePending =
+    Boolean(ONE_TIME_CACHE_RESTORE_ID) && lastCacheRestoreId !== ONE_TIME_CACHE_RESTORE_ID;
+
   return {
     found: true,
     data: doc.data,
     version,
     etag,
     updatedAt: doc.updatedAt ? updatedAt.toISOString() : null,
+    lastCacheRestoreId,
+    restorePending,
+    restoreId: ONE_TIME_CACHE_RESTORE_ID,
+    summary: buildServerDataSummary(doc.data),
   };
 }
 
@@ -333,22 +395,80 @@ export async function safeSaveToMongo(
   options: {
     baseVersion?: number | null;
     forceReplace?: boolean;
+    oneTimeCacheRestoreId?: string;
     reason?: string;
     actorEmail?: string;
   } = {}
 ): Promise<
-  | { ok: true; version: number; etag: string; savedAt: string }
+  | { ok: true; version: number; etag: string; savedAt: string; restoredOneTime?: boolean }
   | { ok: false; status: number; code: string; error: string; currentVersion: number; currentEtag: string }
 > {
   const existingDoc = await EletroflowModel.findOne({ key: "eletroflow_data" }).maxTimeMS(8000).lean();
   const forceReplace = options.forceReplace === true;
+  const requestedRestoreId =
+    typeof options.oneTimeCacheRestoreId === "string" ? options.oneTimeCacheRestoreId.trim() : "";
+  const isOneTimeRestoreRequest =
+    Boolean(ONE_TIME_CACHE_RESTORE_ID) && requestedRestoreId === ONE_TIME_CACHE_RESTORE_ID;
 
   if (existingDoc && existingDoc.data) {
     const existingVersion =
       typeof existingDoc.version === "number" && existingDoc.version > 0 ? existingDoc.version : 1;
     const existingEtag = computeDataEtag(existingVersion, existingDoc.updatedAt);
+    const existingRestoreId =
+      typeof existingDoc.lastCacheRestoreId === "string" ? existingDoc.lastCacheRestoreId : "";
+    const restoreIsArmed =
+      Boolean(ONE_TIME_CACHE_RESTORE_ID) && existingRestoreId !== ONE_TIME_CACHE_RESTORE_ID;
 
-    if (!forceReplace) {
+    if (isOneTimeRestoreRequest) {
+      if (!restoreIsArmed) {
+        return {
+          ok: false,
+          status: 409,
+          code: "ALREADY_RESTORED",
+          error: "A restauração única do cache já foi concluída. O aplicativo já está operando normalmente.",
+          currentVersion: existingVersion,
+          currentEtag: existingEtag,
+        };
+      }
+
+      if (!isAuthorizedAdminEmail(options.actorEmail || "", existingDoc.data)) {
+        return {
+          ok: false,
+          status: 403,
+          code: "UNAUTHORIZED_RESTORE",
+          error: "Apenas um administrador autenticado pode confirmar a restauração única do SGBD.",
+          currentVersion: existingVersion,
+          currentEtag: existingEtag,
+        };
+      }
+
+      if (
+        !Array.isArray(cleanPayload.vehicles) ||
+        cleanPayload.vehicles.length === 0 ||
+        !Array.isArray(cleanPayload.transactions) ||
+        cleanPayload.transactions.length === 0
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: "EMPTY_RESTORE_CACHE",
+          error: "Cache do navegador vazio ou incompleto. Restauração bloqueada para proteger o SGBD.",
+          currentVersion: existingVersion,
+          currentEtag: existingEtag,
+        };
+      }
+    } else if (restoreIsArmed) {
+      return {
+        ok: false,
+        status: 409,
+        code: "RESTORE_PENDING",
+        error: "Restauração única do cache está aguardando confirmação. Nenhuma outra gravação é permitida até a conclusão.",
+        currentVersion: existingVersion,
+        currentEtag: existingEtag,
+      };
+    }
+
+    if (!forceReplace && !isOneTimeRestoreRequest) {
       if (options.baseVersion === null || options.baseVersion === undefined || !Number.isFinite(Number(options.baseVersion))) {
         return {
           ok: false,
@@ -372,7 +492,7 @@ export async function safeSaveToMongo(
       }
     }
 
-    const guard = checkDataLossGuard(existingDoc.data, cleanPayload, forceReplace);
+    const guard = checkDataLossGuard(existingDoc.data, cleanPayload, forceReplace || isOneTimeRestoreRequest);
     if (!guard.allowed) {
       return {
         ok: false,
@@ -390,7 +510,9 @@ export async function safeSaveToMongo(
         sourceKey: "eletroflow_data",
         version: existingVersion,
         savedAt: new Date(),
-        reason: options.reason || (forceReplace ? "before-force-replace" : "before-update"),
+        reason: isOneTimeRestoreRequest
+          ? "before-one-time-cache-restore"
+          : options.reason || (forceReplace ? "before-force-replace" : "before-update"),
         actorEmail: options.actorEmail || "",
         txCount: Array.isArray(existingDoc.data.transactions) ? existingDoc.data.transactions.length : 0,
         vehiclesCount: Array.isArray(existingDoc.data.vehicles) ? existingDoc.data.vehicles.length : 0,
@@ -418,15 +540,20 @@ export async function safeSaveToMongo(
     const nextVersion = existingVersion + 1;
     const now = new Date();
 
-    // Atomic compare-and-swap update so concurrent writes cannot race
+    // Atomic compare-and-swap update so concurrent writes or double restores cannot race
     const filter: any = { key: "eletroflow_data" };
-    if (!forceReplace) {
+    const setPayload: any = { data: cleanPayload, version: nextVersion, updatedAt: now };
+
+    if (isOneTimeRestoreRequest) {
+      filter.lastCacheRestoreId = { $ne: ONE_TIME_CACHE_RESTORE_ID };
+      setPayload.lastCacheRestoreId = ONE_TIME_CACHE_RESTORE_ID;
+    } else if (!forceReplace) {
       filter.$or = [{ version: existingVersion }, ...(existingVersion === 1 ? [{ version: { $exists: false } }] : [])];
     }
 
     const updated = await EletroflowModel.findOneAndUpdate(
       filter,
-      { $set: { data: cleanPayload, version: nextVersion, updatedAt: now } },
+      { $set: setPayload },
       { new: true }
     )
       .maxTimeMS(8000)
@@ -437,8 +564,10 @@ export async function safeSaveToMongo(
       return {
         ok: false,
         status: 409,
-        code: "VERSION_CONFLICT",
-        error: "Outra atualização ocorreu simultaneamente. Sincronizando dados mais recentes.",
+        code: isOneTimeRestoreRequest ? "ALREADY_RESTORED" : "VERSION_CONFLICT",
+        error: isOneTimeRestoreRequest
+          ? "A restauração única já foi executada por outro dispositivo. Sincronizando dados válidos."
+          : "Outra atualização ocorreu simultaneamente. Sincronizando dados mais recentes.",
         currentVersion: latest.version,
         currentEtag: latest.etag,
       };
@@ -450,6 +579,7 @@ export async function safeSaveToMongo(
       version: nextVersion,
       etag: computeDataEtag(nextVersion, finalUpdatedAt),
       savedAt: finalUpdatedAt.toISOString(),
+      restoredOneTime: isOneTimeRestoreRequest,
     };
   }
 
@@ -457,7 +587,14 @@ export async function safeSaveToMongo(
   const now = new Date();
   const created = await EletroflowModel.findOneAndUpdate(
     { key: "eletroflow_data" },
-    { $set: { data: cleanPayload, version: 1, updatedAt: now } },
+    {
+      $set: {
+        data: cleanPayload,
+        version: 1,
+        lastCacheRestoreId: ONE_TIME_CACHE_RESTORE_ID,
+        updatedAt: now,
+      },
+    },
     { upsert: true, new: true }
   )
     .maxTimeMS(8000)
@@ -469,6 +606,7 @@ export async function safeSaveToMongo(
     version: 1,
     etag: computeDataEtag(1, finalUpdatedAt),
     savedAt: finalUpdatedAt.toISOString(),
+    restoredOneTime: isOneTimeRestoreRequest,
   };
 }
 

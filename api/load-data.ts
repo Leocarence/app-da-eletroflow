@@ -46,13 +46,26 @@ export default async function handler(req: any, res: any) {
     }
 
     const loaded = await safeLoadFromMongo();
+    if (!loaded.found) {
+      res.setHeader('ETag', loaded.etag);
+      res.setHeader('X-Data-Version', String(loaded.version));
+      res.setHeader('X-Data-Source', 'mongodb');
+      return res.status(200).json({ status: 'empty' });
+    }
+
+    if (loaded.restorePending) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Data-Source', 'restore-pending');
+      return res.status(200).json({
+        status: 'cache_restore_pending',
+        restoreId: loaded.restoreId,
+        serverSummary: loaded.summary,
+      });
+    }
+
     res.setHeader('ETag', loaded.etag);
     res.setHeader('X-Data-Version', String(loaded.version));
     res.setHeader('X-Data-Source', 'mongodb');
-
-    if (!loaded.found) {
-      return res.status(200).json({ status: 'empty' });
-    }
 
     const clientEtag = normalizeEtag(
       req.headers?.['if-none-match'] || req.headers?.['x-data-version']

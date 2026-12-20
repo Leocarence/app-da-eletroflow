@@ -228,6 +228,34 @@ export default function App() {
     new URLSearchParams(window.location.search).get('resgate') === '1';
   const [rescueRestoreConfirm, setRescueRestoreConfirm] = useState(false);
 
+  // One-time atomic browser cache restoration state
+  const [pendingCacheRestore, setPendingCacheRestore] = useState<{
+    restoreId: string;
+    serverSummary?: {
+      txCount: number;
+      vehiclesCount: number;
+      rentalsCount: number;
+      cashEstimate: number;
+      latestTxDate: string;
+    };
+  } | null>(null);
+  const pendingCacheRestoreRef = useRef<typeof pendingCacheRestore>(null);
+  pendingCacheRestoreRef.current = pendingCacheRestore;
+  const [hasRealLocalCache, setHasRealLocalCache] = useState<boolean>(() => {
+    try {
+      return Boolean(
+        localStorage.getItem('loca_vehicles') ||
+          localStorage.getItem('loca_transactions') ||
+          localStorage.getItem('loca_db_safety_backup')
+      );
+    } catch {
+      return false;
+    }
+  });
+  const [isExecutingCacheRestore, setIsExecutingCacheRestore] = useState(false);
+  const [cacheRestoreError, setCacheRestoreError] = useState<string | null>(null);
+  const [cacheRestoreDismissedForSession, setCacheRestoreDismissedForSession] = useState(false);
+
   // Latest state refs so async handlers never send stale closures to /api/save-data
   const vehiclesRef = useRef(vehicles);
   const rentalsRef = useRef(rentals);
@@ -395,11 +423,23 @@ export default function App() {
           }
 
           const serverBackup = await response.json();
+          if (serverBackup?.status === 'cache_restore_pending' && serverBackup?.restoreId) {
+            setPendingCacheRestore({
+              restoreId: serverBackup.restoreId,
+              serverSummary: serverBackup.serverSummary,
+            });
+            dbReadOnlyRef.current = true;
+            setDbReadOnly(true);
+            return;
+          }
           if (pollStartTime < lastMutationTimeRef.current || isSavingRef.current) {
             console.log("[Background Poll] Stale or concurrent poll request ignored to prevent state regression.");
             return;
           }
           if (serverBackup && serverBackup.vehicles && serverBackup.vehicles.length > 0) {
+            if (pendingCacheRestoreRef.current) {
+              setPendingCacheRestore(null);
+            }
             hydratedFromServerRef.current = true;
             dbReadOnlyRef.current = false;
             setDbReadOnly(false);
@@ -782,6 +822,7 @@ export default function App() {
       let hasChanges = false;
       let canAutoRealize = false;
       let serverUnavailable = false;
+      let restorePending = false;
 
       try {
         // Load session
@@ -827,7 +868,26 @@ export default function App() {
               lastVersionRef.current = Number(versionHeader);
             }
             const serverBackup = await response.json();
-            if (serverBackup && serverBackup.vehicles && serverBackup.vehicles.length > 0) {
+            if (serverBackup?.status === 'cache_restore_pending' && serverBackup?.restoreId) {
+              // One-time browser cache restore is ARMED on the server — NEVER overwrite localStorage!
+              restorePending = true;
+              dbReadOnlyRef.current = true;
+              setDbReadOnly(true);
+              setPendingCacheRestore({
+                restoreId: serverBackup.restoreId,
+                serverSummary: serverBackup.serverSummary,
+              });
+              try {
+                setHasRealLocalCache(
+                  Boolean(
+                    localStorage.getItem('loca_vehicles') ||
+                      localStorage.getItem('loca_transactions') ||
+                      localStorage.getItem('loca_db_safety_backup')
+                  )
+                );
+              } catch {}
+              console.log('[Cache Restore] One-time restore armed — preserving untouched browser cache.');
+            } else if (serverBackup && serverBackup.vehicles && serverBackup.vehicles.length > 0) {
               parsedVehicles = normalizeVehicleStatuses(serverBackup.vehicles || [], serverBackup.rentals || []);
               parsedRentals = serverBackup.rentals || [];
               parsedTransactions = serverBackup.transactions || [];
@@ -977,10 +1037,11 @@ export default function App() {
         }
 
         // Auto-realize future installments ONLY when hydrated from live MongoDB AND an authenticated non-socio user is active!
-        // Never mutate MongoDB from an unauthenticated login screen, preview iframe, or fallback cache.
+        // Never mutate MongoDB from an unauthenticated login screen, preview iframe, pending cache restore, or fallback cache.
         canAutoRealize =
           loadedFromLiveMongo &&
           !serverUnavailable &&
+          !restorePending &&
           !!parsedSessionUser &&
           parsedSessionUser.role !== 'socio';
 
@@ -1133,8 +1194,8 @@ export default function App() {
       setAccessLogs(parsedAccessLogs);
       setInterestedLeads(parsedLeads);
 
-      // Write standard local storage keys ONLY when hydrated from server (never overwrite local cache while DB is unavailable)
-      if (!serverUnavailable) {
+      // Write standard local storage keys ONLY when hydrated from server (never overwrite local cache while DB is unavailable or restore is armed)
+      if (!serverUnavailable && !restorePending) {
         localStorage.setItem('loca_vehicles', JSON.stringify(parsedVehicles));
         localStorage.setItem('loca_rentals', JSON.stringify(parsedRentals));
         localStorage.setItem('loca_transactions', JSON.stringify(parsedTransactions));
@@ -2195,6 +2256,280 @@ export default function App() {
     setRescueRestoreConfirm(false);
   };
 
+  const executeOneTimeCacheRestore = async () => {
+    if (!pendingCacheRestore || !currentUser || !hasRealLocalCache) return;
+    setIsExecutingCacheRestore(true);
+    setCacheRestoreError(null);
+    isSavingRef.current = true;
+    lastMutationTimeRef.current = Date.now();
+
+    try {
+      const normalizedVehicles = normalizeVehicleStatuses(vehiclesRef.current, rentalsRef.current);
+      const response = await fetch('/api/save-data', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-email': currentUser.email,
+        },
+        body: JSON.stringify({
+          vehicles: normalizedVehicles,
+          rentals: rentalsRef.current,
+          transactions: transactionsRef.current,
+          futureExpenses: futureExpensesRef.current,
+          users: usersRef.current,
+          accessLogs: accessLogsRef.current,
+          interestedLeads: interestedLeadsRef.current,
+          _meta: {
+            forceReplace: true,
+            oneTimeCacheRestoreId: pendingCacheRestore.restoreId,
+            reason: 'one-time-browser-cache-restore',
+          },
+        }),
+      });
+
+      const resJson = await response.json().catch(() => ({}));
+
+      if (response.status === 409 && resJson?.code === 'ALREADY_RESTORED') {
+        setPendingCacheRestore(null);
+        setCacheRestoreDismissedForSession(false);
+        await forceReloadFromServer(true);
+        showNotification('A restauração única já havia sido concluída. Base sincronizada!', 'info');
+        return;
+      }
+
+      if (!response.ok) {
+        setCacheRestoreError(resJson?.error || `Erro ao restaurar SGBD (HTTP ${response.status}).`);
+        return;
+      }
+
+      const newEtag = response.headers.get('ETag') || resJson?.etag;
+      if (newEtag) lastEtagRef.current = newEtag;
+      const versionHeader = response.headers.get('X-Data-Version');
+      if (versionHeader !== null && Number.isFinite(Number(versionHeader))) {
+        lastVersionRef.current = Number(versionHeader);
+      } else if (typeof resJson?.version === 'number') {
+        lastVersionRef.current = resJson.version;
+      }
+
+      hydratedFromServerRef.current = true;
+      dbReadOnlyRef.current = false;
+      setDbReadOnly(false);
+      setPendingCacheRestore(null);
+      setCacheRestoreDismissedForSession(false);
+
+      // Align localStorage safety backup with the newly restored authoritative data
+      localStorage.setItem('loca_vehicles', JSON.stringify(normalizedVehicles));
+      localStorage.setItem('loca_rentals', JSON.stringify(rentalsRef.current));
+      localStorage.setItem('loca_transactions', JSON.stringify(transactionsRef.current));
+      localStorage.setItem('loca_future_expenses', JSON.stringify(futureExpensesRef.current));
+      localStorage.setItem('loca_users', JSON.stringify(usersRef.current));
+      localStorage.setItem('loca_access_logs', JSON.stringify(accessLogsRef.current));
+      localStorage.setItem('loca_interested_leads', JSON.stringify(interestedLeadsRef.current));
+      localStorage.setItem(
+        'loca_db_safety_backup',
+        JSON.stringify({
+          vehicles: normalizedVehicles,
+          rentals: rentalsRef.current,
+          transactions: transactionsRef.current,
+          futureExpenses: futureExpensesRef.current,
+          users: usersRef.current,
+          accessLogs: accessLogsRef.current,
+          interestedLeads: interestedLeadsRef.current,
+        })
+      );
+
+      showNotification(
+        '✓ SGBD restaurado com sucesso a partir do cache deste navegador! O sistema voltou ao modo normal.',
+        'success'
+      );
+      checkDbStatus();
+    } catch (e: any) {
+      setCacheRestoreError(e?.message || 'Falha de rede ao enviar o cache para o SGBD.');
+    } finally {
+      isSavingRef.current = false;
+      setIsExecutingCacheRestore(false);
+    }
+  };
+
+  const isRestoreAdmin = Boolean(
+    currentUser &&
+      (currentUser.role === 'admin' ||
+        currentUser.email?.toLowerCase() === 'leojoex@hotmail.com' ||
+        currentUser.email?.toLowerCase() === 'carenceveiculos@gmail.com')
+  );
+
+  const preLoginRestoreBanner =
+    pendingCacheRestore && !currentUser ? (
+      <div className="bg-amber-950 text-amber-50 border-b-2 border-amber-400 px-4 py-3.5 shadow-lg">
+        <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <p className="text-xs sm:text-sm font-black uppercase tracking-wider text-amber-300">
+              Restauração Única do Cache Armada — Download do SGBD Pausado
+            </p>
+            {hasRealLocalCache ? (
+              <p className="text-xs text-amber-100 mt-0.5">
+                Cache local intacto detectado neste navegador:{' '}
+                <strong>{transactions.length} lançamentos</strong> • Caixa calculado:{' '}
+                <strong>{formatCurrency(financials.currentCash)}</strong>. Faça login como
+                administrador para confirmar a sobrescrita do SGBD.
+              </p>
+            ) : (
+              <p className="text-xs text-rose-200 mt-0.5">
+                Nenhum cache local salvo foi encontrado neste navegador. Restaure a pasta de cache
+                antiga e recarregue esta página (Ctrl+F5).
+              </p>
+            )}
+          </div>
+        </div>
+      </div>
+    ) : null;
+
+  const postLoginRestoreModal =
+    pendingCacheRestore && currentUser && !cacheRestoreDismissedForSession ? (
+      <div className="fixed inset-0 z-[100] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="w-full max-w-2xl rounded-2xl bg-slate-900 border-2 border-amber-400/70 shadow-2xl text-white overflow-hidden">
+          <div className="bg-amber-500/15 border-b border-amber-400/30 px-6 py-4 flex items-center gap-3">
+            <Database className="h-6 w-6 text-amber-300 shrink-0" />
+            <div>
+              <h2 className="text-base sm:text-lg font-black text-amber-200">
+                Restauração Única do SGBD a partir do Cache
+              </h2>
+              <p className="text-xs text-slate-300">
+                O download da nuvem foi pausado para proteger o cache deste navegador. Confira os
+                números abaixo antes de confirmar.
+              </p>
+            </div>
+          </div>
+
+          <div className="p-6 space-y-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div
+                className={`rounded-xl p-4 border ${
+                  hasRealLocalCache
+                    ? 'bg-emerald-950/50 border-emerald-500/50'
+                    : 'bg-rose-950/50 border-rose-500/50'
+                }`}
+              >
+                <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                  Cache Detectado NESTE Navegador
+                </p>
+                {hasRealLocalCache ? (
+                  <div className="mt-2.5 space-y-1.5 text-xs text-slate-200">
+                    <p>
+                      Caixa calculado:{' '}
+                      <strong className="text-base text-emerald-300">
+                        {formatCurrency(financials.currentCash)}
+                      </strong>
+                    </p>
+                    <p>
+                      Lançamentos: <strong>{transactions.length}</strong>
+                    </p>
+                    <p>
+                      Veículos: <strong>{vehicles.length}</strong> • Contratos:{' '}
+                      <strong>{rentals.length}</strong>
+                    </p>
+                    <p>
+                      Último lançamento:{' '}
+                      <strong>
+                        {transactions.reduce((acc, t) => (t?.date && t.date > acc ? t.date : acc), '') ||
+                          '—'}
+                      </strong>
+                    </p>
+                  </div>
+                ) : (
+                  <p className="mt-2 text-xs text-rose-200">
+                    Nenhum cache salvo foi encontrado neste navegador (apenas dados de fábrica).
+                    Feche o navegador, restaure a pasta de cache antiga e abra novamente.
+                  </p>
+                )}
+              </div>
+
+              <div className="rounded-xl p-4 border bg-slate-800/70 border-slate-700">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  SGBD Atual (será salvo em snapshot)
+                </p>
+                {pendingCacheRestore.serverSummary ? (
+                  <div className="mt-2.5 space-y-1.5 text-xs text-slate-300">
+                    <p>
+                      Caixa atual no banco:{' '}
+                      <strong className="text-base text-amber-300">
+                        {formatCurrency(pendingCacheRestore.serverSummary.cashEstimate)}
+                      </strong>
+                    </p>
+                    <p>
+                      Lançamentos: <strong>{pendingCacheRestore.serverSummary.txCount}</strong>
+                    </p>
+                    <p>
+                      Veículos: <strong>{pendingCacheRestore.serverSummary.vehiclesCount}</strong> •
+                      Contratos: <strong>{pendingCacheRestore.serverSummary.rentalsCount}</strong>
+                    </p>
+                    <p>
+                      Último lançamento:{' '}
+                      <strong>{pendingCacheRestore.serverSummary.latestTxDate || '—'}</strong>
+                    </p>
+                  </div>
+                ) : (
+                  <p className="mt-2 text-xs text-slate-400">Aguardando confirmação.</p>
+                )}
+              </div>
+            </div>
+
+            {!isRestoreAdmin && (
+              <div className="rounded-xl bg-rose-950/70 border border-rose-500/50 px-4 py-3 text-xs text-rose-200">
+                Sua conta ({currentUser.email}) não é administradora. Faça login com uma conta
+                administradora para autorizar a restauração do SGBD.
+              </div>
+            )}
+
+            {cacheRestoreError && (
+              <div className="rounded-xl bg-rose-950/70 border border-rose-500/50 px-4 py-3 text-xs text-rose-200">
+                {cacheRestoreError}
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 pt-2 border-t border-slate-800">
+              <div className="flex flex-wrap items-center gap-2">
+                {hasRealLocalCache && (
+                  <button
+                    type="button"
+                    onClick={handleRescueExport}
+                    className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    Baixar JSON deste Cache
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setCacheRestoreDismissedForSession(true)}
+                  disabled={isExecutingCacheRestore}
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold cursor-pointer"
+                >
+                  Não é este dispositivo (Aguardar)
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={!hasRealLocalCache || !isRestoreAdmin || isExecutingCacheRestore}
+                onClick={executeOneTimeCacheRestore}
+                className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 text-xs sm:text-sm font-black shadow-lg shadow-emerald-500/20 cursor-pointer"
+              >
+                {isExecutingCacheRestore
+                  ? 'Restaurando SGBD...'
+                  : 'Sobrescrever SGBD com este Cache Agora'}
+              </button>
+            </div>
+
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Assim que você confirmar, o estado anterior do MongoDB será arquivado em snapshot,
+              este cache passará a ser a base oficial e o modo restauração será desativado
+              automaticamente em todos os dispositivos.
+            </p>
+          </div>
+        </div>
+      </div>
+    ) : null;
+
   const rescuePanel = isRescueMode ? (
     <div className="bg-emerald-950 text-white border-b-2 border-emerald-400 px-4 py-4 shadow-lg">
       <div className="max-w-5xl mx-auto flex flex-col gap-3">
@@ -2241,6 +2576,7 @@ export default function App() {
   if (!currentUser) {
     return (
       <>
+        {preLoginRestoreBanner}
         {rescuePanel}
         <LoginScreen onLogin={handleLogin} users={users} />
         {toast && (
@@ -2264,6 +2600,21 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50/50 flex flex-col font-sans overflow-x-hidden w-full">
+      {postLoginRestoreModal}
+      {pendingCacheRestore && cacheRestoreDismissedForSession && (
+        <div className="bg-amber-950 text-amber-50 border-b border-amber-500/60 px-4 py-2.5 text-xs flex items-center justify-between gap-3">
+          <span>
+            Restauração única do cache ainda armada no servidor (modo somente leitura neste dispositivo).
+          </span>
+          <button
+            type="button"
+            onClick={() => setCacheRestoreDismissedForSession(false)}
+            className="px-3 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold cursor-pointer shrink-0"
+          >
+            Abrir Tela de Restauração
+          </button>
+        </div>
+      )}
       {rescuePanel}
       {/* Elegant mobile pull-to-refresh indicators with clean micro-interaction animations */}
       {(pullDistance > 0 || isRefreshing) && (

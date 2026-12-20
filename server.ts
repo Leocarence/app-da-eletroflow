@@ -118,6 +118,16 @@ async function startServer() {
           return res.json({ status: "empty" });
         }
 
+        if (loaded.restorePending) {
+          res.setHeader("Cache-Control", "no-store");
+          res.setHeader("X-Data-Source", "restore-pending");
+          return res.json({
+            status: "cache_restore_pending",
+            restoreId: loaded.restoreId,
+            serverSummary: loaded.summary,
+          });
+        }
+
         memoryCache = loaded.data;
         res.setHeader("ETag", loaded.etag);
         res.setHeader("X-Data-Version", String(loaded.version));
@@ -192,6 +202,8 @@ async function startServer() {
           ? Number(baseVersionRaw)
           : null;
       const forceReplace = meta?.forceReplace === true;
+      const oneTimeCacheRestoreId =
+        typeof meta?.oneTimeCacheRestoreId === "string" ? meta.oneTimeCacheRestoreId.slice(0, 80) : undefined;
       const reason = typeof meta?.reason === "string" ? meta.reason.slice(0, 80) : "client-save";
       const actorEmail =
         typeof req.headers["x-user-email"] === "string" ? req.headers["x-user-email"].slice(0, 120) : "";
@@ -209,6 +221,7 @@ async function startServer() {
         const result = await safeSaveToMongo(cleanPayload, {
           baseVersion,
           forceReplace,
+          oneTimeCacheRestoreId,
           reason,
           actorEmail,
         });

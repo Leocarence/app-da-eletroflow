@@ -64,6 +64,8 @@ export default async function handler(req: any, res: any) {
         ? Number(baseVersionRaw)
         : null;
     const forceReplace = meta?.forceReplace === true;
+    const oneTimeCacheRestoreId =
+      typeof meta?.oneTimeCacheRestoreId === 'string' ? meta.oneTimeCacheRestoreId.slice(0, 80) : undefined;
     const reason = typeof meta?.reason === 'string' ? meta.reason.slice(0, 80) : 'client-save';
     const actorEmail =
       typeof req.headers?.['x-user-email'] === 'string'
@@ -73,6 +75,7 @@ export default async function handler(req: any, res: any) {
     const result = await safeSaveToMongo(validation.cleanPayload, {
       baseVersion,
       forceReplace,
+      oneTimeCacheRestoreId,
       reason,
       actorEmail,
     });
