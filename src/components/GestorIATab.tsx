@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { 
@@ -146,6 +146,474 @@ const INITIAL_MESSAGE: ChatMessage = {
   timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
 };
 
+const MAX_PERSISTED_CHAT_MESSAGES = 60;
+
+function persistChatMessages(msgs: ChatMessage[]) {
+  try {
+    const compact = msgs
+      .filter((m) => !m.isStreaming)
+      .slice(-MAX_PERSISTED_CHAT_MESSAGES)
+      .map((m) => {
+        if (!m.attachments || m.attachments.length === 0) return m;
+        // Strip large base64 dataUrls from localStorage to keep serialization instant and prevent browser bloat
+        return {
+          ...m,
+          attachments: m.attachments.map((att) => ({
+            ...att,
+            dataUrl: att.dataUrl && att.dataUrl.length > 8192 ? '' : att.dataUrl,
+          })),
+        };
+      });
+    localStorage.setItem('loca_skywalker_chat', JSON.stringify(compact));
+  } catch (_) {}
+}
+
+const PLATE_REGEX = /\b([a-zA-Z]{3}\s*[-–—]?\s*[0-9][a-zA-Z0-9][0-9]{2}|[a-zA-Z]{3}\s*[-–—]?\s*[0-9]{4})\b/g;
+const EXPENSE_CONTEXT_REGEX = /(despesa|despesas|gasto|gastos|oficina|manutenç|parcela|parcelas|financiamento|financiamentos|saída|saida|saídas|saidas|prejuízo|prejuizo|déficit|deficit|dívida|divida|custo|custos|débito|debito|pneu|pneus|seguro|ipva|revis|reparo|reparos|conserto|consertos|pendente|pagar|pago|pagamento)/i;
+const REVENUE_CONTEXT_REGEX = /(receita|receitas|entrada|entradas|aluguel|aluguéis|alugueis|locaç|lucro|lucros|superávit|superavit|faturamento|ganho|ganhos|saldo\s+positivo|receber|recebido)/i;
+const MONEY_REGEX = /([+\-−]?\s*R\$\s*[+\-−]?\s*[\d.,]+|\(\s*R\$\s*[\d.,]+\s*\)|(?<=^|[\s(])[+\-−]\s*[\d.,]+(?:\s*reais)?(?=$|[\s),.;:!])|(?<=^|[\s(])[\d.,]+\s*reais(?=$|[\s),.;:!]))/gi;
+const MARKDOWN_SEPARATOR_ROW_REGEX = /^\|?[\s:]*-{2,}[\s:]*(?:\|[\s:]*-{2,}[\s:]*)+\|?$/;
+
+function isMarkdownTableLine(trimmed: string): boolean {
+  if (!trimmed || !trimmed.includes('|')) return false;
+  if (trimmed.startsWith('|') && trimmed.endsWith('|')) return true;
+  const pipeCount = (trimmed.match(/\|/g) || []).length;
+  return pipeCount >= 2;
+}
+
+function isMarkdownSeparatorRow(trimmed: string): boolean {
+  return MARKDOWN_SEPARATOR_ROW_REGEX.test(trimmed.trim());
+}
+
+function splitMarkdownTableRow(rowLine: string): string[] {
+  return rowLine
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+}
+
+function escapeHtmlBasic(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+// Financial numbers & markdown formatting: Green for positive/revenues, Red for negative/expenses
+// CRITICAL: Vehicle plates (ex: TYU-0E16, ABC-1234) are strictly protected so they are NEVER colored red as negative numbers!
+function highlightFormatting(str: string, contextHint: string = ''): string {
+  if (!str) return '';
+
+  const plateTokens: Record<string, string> = {};
+  let plateCounter = 0;
+
+  let preprocessed = escapeHtmlBasic(str).replace(PLATE_REGEX, (match) => {
+    const cleanUpper = match.toUpperCase().replace(/\s+/g, '');
+    let normalizedPlate = cleanUpper;
+    if (!cleanUpper.includes('-') && cleanUpper.length === 7) {
+      normalizedPlate = `${cleanUpper.substring(0, 3)}-${cleanUpper.substring(3)}`;
+    }
+    const token = `___VEHICLE_PLATE_TOKEN_${plateCounter++}___`;
+    plateTokens[token] = `<span class="inline-flex items-center gap-1 font-mono font-bold tracking-wider text-cyan-300 bg-slate-900/90 px-1.5 py-0.5 rounded border border-cyan-500/40 shadow-xs uppercase not-italic text-[11px] whitespace-nowrap"><span class="w-1.5 h-1.5 rounded-full bg-cyan-400 inline-block"></span>${normalizedPlate}</span>`;
+    return token;
+  });
+
+  let formatted = preprocessed.replace(/\*\*(.*?)\*\*/g, '<strong class="font-bold text-white">$1</strong>');
+
+  const combinedContext = (str + ' ' + contextHint).toLowerCase();
+  const isContextExpense = EXPENSE_CONTEXT_REGEX.test(combinedContext);
+  const isContextRevenue = REVENUE_CONTEXT_REGEX.test(combinedContext);
+
+  formatted = formatted.replace(MONEY_REGEX, (match) => {
+    const isExplicitNegative = match.includes('-') || match.includes('−') || (match.startsWith('(') && match.endsWith(')'));
+    const isExplicitPositive = match.includes('+');
+
+    if (isExplicitNegative || (!isExplicitPositive && isContextExpense && !isContextRevenue)) {
+      return `<span class="inline-flex items-center font-mono font-bold text-rose-400 bg-rose-950/60 px-1.5 py-0.5 rounded border border-rose-500/40 whitespace-nowrap shadow-xs">${match}</span>`;
+    } else {
+      return `<span class="inline-flex items-center font-mono font-bold text-emerald-400 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-500/40 whitespace-nowrap shadow-xs">${match}</span>`;
+    }
+  });
+
+  for (const token of Object.keys(plateTokens)) {
+    formatted = formatted.split(token).join(plateTokens[token]);
+  }
+
+  return formatted;
+}
+
+function renderFormattedText(rawText: string) {
+  if (!rawText) return null;
+
+  const lines = rawText.split('\n');
+  interface ContentBlock {
+    type: 'table' | 'text';
+    lines: string[];
+  }
+  const blocks: ContentBlock[] = [];
+  let currentTable: string[] = [];
+  let currentText: string[] = [];
+
+  const flushText = () => {
+    if (currentText.length > 0) {
+      blocks.push({ type: 'text', lines: [...currentText] });
+      currentText = [];
+    }
+  };
+
+  const flushTable = () => {
+    if (currentTable.length > 0) {
+      if (currentTable.length >= 2) {
+        blocks.push({ type: 'table', lines: [...currentTable] });
+      } else {
+        currentText.push(...currentTable);
+      }
+      currentTable = [];
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (isMarkdownTableLine(trimmed)) {
+      flushText();
+      currentTable.push(trimmed);
+    } else {
+      flushTable();
+      currentText.push(line);
+    }
+  }
+  flushText();
+  flushTable();
+
+  return (
+    <div className="space-y-3 text-xs sm:text-[13px] leading-relaxed w-full min-w-0 break-words">
+      {blocks.map((block, bIdx) => {
+        if (block.type === 'table') {
+          const tableRows = block.lines;
+          const headerCells = splitMarkdownTableRow(tableRows[0]).map((c) => c.replace(/\*\*/g, ''));
+          const dataRows = tableRows.slice(1).filter((r) => !isMarkdownSeparatorRow(r));
+
+          return (
+            <div key={bIdx} className="w-full max-w-full overflow-x-auto my-2.5 rounded-xl border border-slate-700/80 bg-slate-950/70 shadow-md">
+              <table className="w-full table-auto text-left text-xs border-collapse">
+                <thead>
+                  <tr className="bg-slate-800/95 border-b border-slate-700 text-cyan-300 font-mono font-bold">
+                    {headerCells.map((hCell, hIdx) => (
+                      <th key={hIdx} className="px-2.5 py-2 text-[10px] sm:text-[11px] uppercase tracking-wider break-words whitespace-normal align-top">
+                        {hCell}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {dataRows.map((rowLine, rIdx) => {
+                    const cells = splitMarkdownTableRow(rowLine);
+                    return (
+                      <tr
+                        key={rIdx}
+                        className="hover:bg-slate-800/50 border-b border-slate-800/70 text-slate-200 transition-colors last:border-b-0"
+                      >
+                        {cells.map((cell, cIdx) => {
+                          const columnHeader = headerCells[cIdx] || '';
+                          const combinedContext = `${columnHeader} ${rowLine}`;
+                          return (
+                            <td key={cIdx} className="px-2.5 py-2 text-[11px] sm:text-xs font-mono break-words whitespace-normal align-top">
+                              <span dangerouslySetInnerHTML={{ __html: highlightFormatting(cell, combinedContext) }} />
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
+
+        return (
+          <div key={bIdx} className="space-y-1.5 min-w-0 break-words">
+            {block.lines.map((p, pIdx) => {
+              const trimmedLine = p.trim();
+              if (!trimmedLine) return <div key={pIdx} className="h-1" />;
+
+              const headingMatch = trimmedLine.match(/^(#{1,4})\s+(.+)$/);
+              if (headingMatch) {
+                return (
+                  <h4
+                    key={pIdx}
+                    className="font-bold text-cyan-200 text-xs sm:text-sm pt-1 break-words"
+                    dangerouslySetInnerHTML={{ __html: highlightFormatting(headingMatch[2]) }}
+                  />
+                );
+              }
+
+              if (trimmedLine.startsWith('- ') || trimmedLine.startsWith('* ')) {
+                const content = trimmedLine.substring(2);
+                return (
+                  <div key={pIdx} className="flex items-start gap-2 pl-1 min-w-0">
+                    <span className="text-cyan-400 font-bold shrink-0 mt-0.5">•</span>
+                    <span className="min-w-0 break-words" dangerouslySetInnerHTML={{ __html: highlightFormatting(content) }} />
+                  </div>
+                );
+              }
+
+              return (
+                <p key={pIdx} className="min-w-0 break-words" dangerouslySetInnerHTML={{ __html: highlightFormatting(p) }} />
+              );
+            })}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+interface ChatMessageItemProps {
+  msg: ChatMessage;
+  isCopied: boolean;
+  onCopy: (msg: ChatMessage) => void;
+  onPreviewImage: (url: string) => void;
+  onDownloadReport: (rep: GeneratedReportPayload, fmt: 'pdf' | 'csv' | 'txt' | 'json') => void;
+  onNavigateTab: (tab: 'dashboard' | 'financials' | 'transactions' | 'vehicles' | 'rentals' | 'users') => void;
+}
+
+const ChatMessageItem = React.memo<ChatMessageItemProps>(
+  ({ msg, isCopied, onCopy, onPreviewImage, onDownloadReport, onNavigateTab }) => {
+    const isUser = msg.role === 'user';
+    const formattedContent = useMemo(() => {
+      if (isUser || !msg.text) return null;
+      return renderFormattedText(msg.text);
+    }, [isUser, msg.text]);
+
+    return (
+      <div
+        className={`flex items-start gap-2.5 sm:gap-3 w-full min-w-0 ${isUser ? 'justify-end' : 'justify-start'}`}
+      >
+        {!isUser && (
+          <div className="h-8 w-8 rounded-lg bg-gradient-to-tr from-cyan-600 to-brand-500 flex items-center justify-center text-white shrink-0 shadow-md border border-cyan-400/30 mt-0.5">
+            <Bot className="h-4 w-4" />
+          </div>
+        )}
+
+        <div className={`min-w-0 max-w-[92%] sm:max-w-[88%] flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+          <div
+            className={`w-full min-w-0 overflow-hidden break-words rounded-2xl px-4 py-3 shadow-md ${
+              isUser
+                ? 'bg-gradient-to-br from-cyan-600 to-brand-600 text-white rounded-tr-xs border border-cyan-400/30'
+                : 'bg-slate-800/90 text-slate-100 rounded-tl-xs border border-slate-700/80 shadow-inner'
+            }`}
+          >
+            {msg.attachments && msg.attachments.length > 0 && (
+              <div className="mb-2.5 flex flex-wrap gap-2">
+                {msg.attachments.map((att, attIdx) =>
+                  att.isImage && att.dataUrl ? (
+                    <div
+                      key={attIdx}
+                      onClick={() => onPreviewImage(att.dataUrl)}
+                      className="group relative rounded-lg overflow-hidden border border-white/20 bg-black/50 cursor-pointer hover:border-cyan-400 transition-all shadow-md"
+                    >
+                      <img
+                        src={att.dataUrl}
+                        alt={att.name}
+                        className="h-24 w-auto max-w-[180px] object-cover group-hover:scale-105 transition-transform"
+                      />
+                      <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
+                        <Eye className="h-5 w-5 drop-shadow" />
+                      </div>
+                      <div className="absolute bottom-0 inset-x-0 bg-black/80 px-1.5 py-0.5 text-[9px] text-slate-200 truncate font-mono">
+                        {att.name}
+                      </div>
+                    </div>
+                  ) : (att.isAudio || att.type.startsWith('audio/')) && att.dataUrl ? (
+                    <div
+                      key={attIdx}
+                      className="flex flex-col gap-1.5 px-3 py-2 rounded-xl bg-slate-950/70 border border-white/20 text-white text-xs shadow-sm max-w-full"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[10px] text-cyan-200 font-mono">
+                        <span className="flex items-center gap-1 font-bold truncate">
+                          <Volume2 className="h-3.5 w-3.5 text-cyan-300 shrink-0" />
+                          {att.name}
+                        </span>
+                        <span className="text-slate-300 shrink-0">{(att.size / 1024).toFixed(0)} KB</span>
+                      </div>
+                      <audio controls src={att.dataUrl} className="h-8 w-full max-w-[240px]" />
+                    </div>
+                  ) : (
+                    <div
+                      key={attIdx}
+                      className="flex items-center gap-2 px-3 py-2 rounded-lg bg-black/40 border border-white/20 text-white text-xs shadow-sm"
+                    >
+                      <FileText className="h-4 w-4 text-cyan-300 shrink-0" />
+                      <div className="truncate max-w-[150px] sm:max-w-[200px]">
+                        <p className="font-medium truncate text-[11px]">{att.name}</p>
+                        <p className="text-[9px] text-slate-400 font-mono">{(att.size / 1024).toFixed(0)} KB</p>
+                      </div>
+                    </div>
+                  )
+                )}
+              </div>
+            )}
+
+            {isUser ? (
+              <p className="text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap break-words">{msg.text}</p>
+            ) : msg.isStreaming && !msg.text ? (
+              <div className="flex items-center gap-1.5 py-1.5 px-1" aria-label="Carregando resposta">
+                <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '0ms' }} />
+                <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '150ms' }} />
+                <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '300ms' }} />
+              </div>
+            ) : (
+              formattedContent
+            )}
+
+            {msg.generatedReports && msg.generatedReports.length > 0 && (
+              <div className="mt-3 pt-2.5 border-t border-slate-700/80 space-y-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1 font-mono">
+                  <FileDown className="h-3.5 w-3.5 text-cyan-400" />
+                  Relatório Emitido para Download:
+                </span>
+                {msg.generatedReports.map((rep, rIdx) => (
+                  <div
+                    key={rIdx}
+                    className="p-2.5 rounded-xl bg-slate-900/95 border border-cyan-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-md"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-white truncate">{rep.title}</p>
+                      <p className="text-[10px] text-slate-400 font-mono">
+                        Formato fiel à resposta • Baixar novamente:
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onDownloadReport({ ...rep, fullMarkdownText: rep.fullMarkdownText || msg.text }, 'pdf')}
+                        className="px-2.5 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-[10px] font-bold font-mono flex items-center gap-1 transition-all cursor-pointer shadow-xs"
+                      >
+                        <Download className="h-3 w-3" />
+                        PDF
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDownloadReport({ ...rep, fullMarkdownText: rep.fullMarkdownText || msg.text }, 'csv')}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 text-white text-[10px] font-bold font-mono flex items-center gap-1 transition-all cursor-pointer shadow-xs"
+                      >
+                        <Download className="h-3 w-3" />
+                        CSV
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDownloadReport({ ...rep, fullMarkdownText: rep.fullMarkdownText || msg.text }, 'txt')}
+                        className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 text-[10px] font-bold font-mono flex items-center gap-1 transition-all cursor-pointer"
+                      >
+                        TXT
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {msg.actionsExecuted && msg.actionsExecuted.length > 0 && (
+              <div className="mt-3 pt-2.5 border-t border-slate-700/80 space-y-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1 font-mono">
+                  <CheckCircle2 className="h-3 w-3" />
+                  Ação Executada no Sistema:
+                </span>
+                {msg.actionsExecuted.map((act, aIdx) => (
+                  <div
+                    key={aIdx}
+                    className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-900/90 border border-emerald-500/30 text-xs text-slate-200"
+                  >
+                    <div className="flex items-center gap-1.5 truncate">
+                      <span className="font-bold text-white text-[11px]">{act.type}:</span>
+                      <span className="truncate text-slate-300 text-[11px]">{act.description}</span>
+                    </div>
+                    {act.targetTab && (
+                      <button
+                        onClick={() => onNavigateTab(act.targetTab!)}
+                        className="text-[10px] font-bold text-cyan-400 hover:text-cyan-300 flex items-center gap-0.5 shrink-0 hover:underline cursor-pointer"
+                      >
+                        Ver na aba
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {msg.sources && msg.sources.length > 0 && (
+              <div className="mt-3 pt-2.5 border-t border-slate-700/80 space-y-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1 font-mono">
+                  <Globe className="h-3 w-3" />
+                  Fontes consultadas na internet:
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {msg.sources.map((src, sIdx) => (
+                    <a
+                      key={sIdx}
+                      href={src.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900/90 hover:bg-sky-950/80 border border-sky-500/30 hover:border-sky-400/60 text-[11px] text-sky-300 hover:text-sky-200 transition-colors max-w-[260px]"
+                    >
+                      <span className="truncate">{src.title}</span>
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                    </a>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 mt-1 px-1">
+            <span className="text-[9.5px] text-slate-500 font-mono">{msg.timestamp}</span>
+            {msg.origin === 'live' && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-500/30 text-[9.5px] font-mono text-emerald-300">
+                <AudioLines className="h-2.5 w-2.5" />
+                Ao Vivo
+              </span>
+            )}
+            {!isUser && !msg.isStreaming && (
+              <button
+                type="button"
+                onClick={() => onCopy(msg)}
+                title="Copiar resposta"
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono transition-all cursor-pointer ${
+                  isCopied
+                    ? 'text-emerald-400 bg-emerald-950/60 border border-emerald-500/40'
+                    : 'text-slate-400 hover:text-white hover:bg-slate-800 border border-transparent hover:border-slate-700'
+                }`}
+              >
+                {isCopied ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" />
+                    <span>Copiado</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>Copiar</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isUser && (
+          <div className="h-8 w-8 rounded-lg bg-slate-800 flex items-center justify-center text-cyan-400 shrink-0 border border-slate-700 mt-0.5 shadow-sm">
+            <User className="h-4 w-4" />
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+
 const QUICK_PROMPTS = [
   { label: '💰 Saldo & Rentabilidade', prompt: 'Qual o saldo atual em caixa, receitas acumuladas e a rentabilidade líquida geral e do mês?' },
   { label: '🌐 Estudo de Aquisição (App + Web)', prompt: 'Considere todo o nosso fluxo financeiro, rentabilidade e histórico de aquisições; após, pesquise na internet qual o melhor modelo de veículo poderíamos adquirir hoje conforme o perfil da nossa empresa.' },
@@ -189,7 +657,6 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
 
   const [inputMessage, setInputMessage] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [streamingStatus, setStreamingStatus] = useState<string>('');
   const [responseMode, setResponseMode] = useState<'fast' | 'deep'>(() => {
     try {
       const saved = localStorage.getItem('loca_skywalker_mode');
@@ -229,7 +696,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     } catch {}
   }, [webSearchEnabled]);
 
-  const handleCopyMessage = async (msg: ChatMessage) => {
+  const handleCopyMessage = useCallback(async (msg: ChatMessage) => {
     try {
       const cleanText = msg.text.replace(/\*\*(.*?)\*\*/g, '$1');
       await navigator.clipboard.writeText(cleanText);
@@ -241,7 +708,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     } catch (_) {
       showNotification('Não foi possível copiar automaticamente.', 'error');
     }
-  };
+  }, [showNotification]);
 
   // Audio recording states
   const [isRecording, setIsRecording] = useState(false);
@@ -251,7 +718,9 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
   const recordingTimerRef = useRef<number | null>(null);
   const autoSendAudioRef = useRef<boolean>(false);
 
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const prevMessageCountRef = useRef<number>(messages.length);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -440,7 +909,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
       if (currentTable.length > 0) {
         if (currentTable.length >= 2) {
           const headers = parsePipeRow(currentTable[0]);
-          const dataLines = currentTable.slice(1).filter(l => !/^\|[\s\-:|]+\|$/.test(l.trim()) && !l.includes('---'));
+          const dataLines = currentTable.slice(1).filter((l) => !isMarkdownSeparatorRow(l));
           const rows = dataLines.map(parsePipeRow);
           blocks.push({ type: 'table', lines: [...currentTable], headers, rows });
         } else {
@@ -452,7 +921,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
 
     for (const line of lines) {
       const trimmed = line.trim();
-      if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
+      if (isMarkdownTableLine(trimmed)) {
         flushText();
         currentTable.push(trimmed);
       } else {
@@ -800,16 +1269,29 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     window.addEventListener('touchend', onEnd);
   };
 
-  // Auto-save chat history locally
+  // Persist chat history ONLY when not actively streaming (prevents 300+ synchronous localStorage writes per reply)
   useEffect(() => {
-    try {
-      localStorage.setItem('loca_skywalker_chat', JSON.stringify(messages));
-    } catch (e) {}
-  }, [messages]);
+    if (isLoading) return;
+    const timer = window.setTimeout(() => {
+      persistChatMessages(messages);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [messages, isLoading]);
 
-  // Scroll to bottom on new messages
+  // Smooth scroll only on brand-new messages; instant pin-to-bottom while streaming (only if user is near bottom)
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const container = messagesContainerRef.current;
+    const isNewMessage = messages.length !== prevMessageCountRef.current;
+    prevMessageCountRef.current = messages.length;
+
+    if (!container) return;
+    const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+
+    if (isNewMessage) {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+    } else if (distanceFromBottom < 180) {
+      container.scrollTop = container.scrollHeight;
+    }
   }, [messages, isLoading]);
 
   const handleClearChat = () => {
@@ -999,6 +1481,41 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
             });
           }
         }
+        else if (name === 'update_vehicle_details') {
+          const plateOrId = String(args.plateOrId || '');
+          const target = vehicles.find(v =>
+            v.id === plateOrId ||
+            v.plate.toUpperCase().replace('-', '') === plateOrId.toUpperCase().replace('-', '')
+          );
+          if (target && onUpdateVehicle) {
+            const patch: Partial<Vehicle> = {};
+            const changes: string[] = [];
+            if (args.weeklyRate !== undefined && !isNaN(Number(args.weeklyRate))) {
+              patch.weeklyRate = Number(args.weeklyRate);
+              changes.push(`Semanal: R$ ${Number(args.weeklyRate).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`);
+            }
+            if (args.depositValue !== undefined && !isNaN(Number(args.depositValue))) {
+              patch.depositValue = Number(args.depositValue);
+              changes.push(`Caução: R$ ${Number(args.depositValue).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`);
+            }
+            if (args.mileage !== undefined && !isNaN(Number(args.mileage))) {
+              patch.mileage = Number(args.mileage);
+              changes.push(`KM: ${Number(args.mileage).toLocaleString('pt-BR')}`);
+            }
+            if (args.brandModel) {
+              patch.brandModel = String(args.brandModel);
+              changes.push(`Modelo: ${String(args.brandModel)}`);
+            }
+            if (Object.keys(patch).length > 0) {
+              onUpdateVehicle(target.id, patch);
+              executed.push({
+                type: 'Veículo Atualizado',
+                description: `${target.brandModel} (${target.plate}) — ${changes.join(', ')}`,
+                targetTab: 'vehicles'
+              });
+            }
+          }
+        }
         else if (name === 'delete_transaction') {
           const targetId = String(args.transactionId || '');
           const descFilter = args.description ? String(args.description).toLowerCase() : '';
@@ -1082,17 +1599,29 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     handleSendMessage(inputMessage, [audioFile]);
   };
 
-  const buildCompactLiveData = () => ({
-    vehicles: vehicles.filter((v) => !v.isDeleted),
-    rentals: rentals.filter((r) => !r.isDeleted),
-    transactions: transactions.filter((t) => !t.isDeleted),
-    futureExpenses: futureExpenses.filter((fe) => !fe.isDeleted),
-    interestedLeads,
-    currentUser: currentUser
-      ? { name: currentUser.name, email: currentUser.email, role: currentUser.role }
-      : null,
-    financials,
-  });
+  const compactLiveData = useMemo(
+    () => ({
+      vehicles: vehicles.filter((v) => !v.isDeleted),
+      rentals: rentals.filter((r) => !r.isDeleted),
+      transactions: transactions.filter((t) => !t.isDeleted),
+      futureExpenses: futureExpenses.filter((fe) => !fe.isDeleted),
+      interestedLeads,
+      currentUser: currentUser
+        ? { name: currentUser.name, email: currentUser.email, role: currentUser.role }
+        : null,
+      financials,
+    }),
+    [vehicles, rentals, transactions, futureExpenses, interestedLeads, currentUser, financials]
+  );
+
+  const liveRecentHistory = useMemo(
+    () =>
+      messages
+        .filter((m) => !m.isStreaming && m.text && m.id !== 'msg_welcome')
+        .slice(-12)
+        .map((m) => ({ role: m.role, text: m.text })),
+    [messages]
+  );
 
   const handleStopStreaming = () => {
     if (abortControllerRef.current) {
@@ -1100,7 +1629,6 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
       abortControllerRef.current = null;
     }
     setIsLoading(false);
-    setStreamingStatus('');
   };
 
   const handleExecuteLiveAction = (name: string, args: Record<string, any>) => {
@@ -1137,9 +1665,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     if (appended.length > 0) {
       setMessages((prev) => {
         const next = [...prev, ...appended];
-        try {
-          localStorage.setItem('loca_skywalker_chat', JSON.stringify(next));
-        } catch {}
+        persistChatMessages(next);
         return next;
       });
     }
@@ -1199,15 +1725,27 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
       setAttachments([]);
     }
     setIsLoading(true);
-    setStreamingStatus('');
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
+
+    let streamFlushTimer: number | null = null;
+    const clearStreamFlushTimer = () => {
+      if (streamFlushTimer !== null) {
+        window.clearTimeout(streamFlushTimer);
+        streamFlushTimer = null;
+      }
+    };
 
     try {
       const defaultPromptForMedia = activeAttachments.some((a) => a.isAudio)
         ? 'Ouça atentamente esta mensagem de áudio do usuário e execute ou responda exatamente o que foi solicitado.'
         : 'Por favor, analise minuciosamente os arquivos/documentos anexados e processe as informações no sistema.';
+
+      const cleanHistory = messages
+        .filter((m) => !m.isStreaming && m.text && m.id !== 'msg_welcome')
+        .slice(-16)
+        .map((m) => ({ role: m.role, text: m.text }));
 
       const res = await fetch('/api/gestor-ia/chat', {
         method: 'POST',
@@ -1217,8 +1755,8 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
         },
         body: JSON.stringify({
           message: query || defaultPromptForMedia,
-          history: messages.slice(-8).map((m) => ({ role: m.role, text: m.text })),
-          liveData: buildCompactLiveData(),
+          history: cleanHistory,
+          liveData: compactLiveData,
           attachments: attachmentsForApi,
           mode: responseMode,
           webSearchEnabled,
@@ -1239,6 +1777,19 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
       let finalReplyText = '';
       let finalFunctionCalls: Array<{ name: string; args: any }> = [];
       let finalSources: Array<{ title: string; url: string }> = [];
+
+      const scheduleStreamTextFlush = () => {
+        if (streamFlushTimer !== null) return;
+        streamFlushTimer = window.setTimeout(() => {
+          streamFlushTimer = null;
+          const snapshotText = finalReplyText;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === streamMsgId ? { ...m, text: snapshotText } : m
+            )
+          );
+        }, 75);
+      };
 
       const contentType = res.headers.get('content-type') || '';
 
@@ -1277,26 +1828,16 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
             }
 
             if (eventType === 'status') {
-              // Silent loading: keep clean '...' animation without narrating internal tool calls
+              // Silent loading: keep clean '...' animation only
             } else if (eventType === 'delta' && payload.text) {
               finalReplyText += payload.text;
-              setStreamingStatus('');
-              const snapshotText = finalReplyText;
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === streamMsgId ? { ...m, text: snapshotText } : m
-                )
-              );
+              scheduleStreamTextFlush();
             } else if (eventType === 'sources' && Array.isArray(payload.sources)) {
               finalSources = payload.sources;
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === streamMsgId ? { ...m, sources: finalSources } : m
-                )
-              );
             } else if (eventType === 'actions' && Array.isArray(payload.functionCalls)) {
               finalFunctionCalls = payload.functionCalls;
             } else if (eventType === 'done') {
+              clearStreamFlushTimer();
               if (payload.reply && !finalReplyText) {
                 finalReplyText = payload.reply;
               }
@@ -1307,10 +1848,12 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
                 finalSources = payload.sources;
               }
             } else if (eventType === 'error') {
+              clearStreamFlushTimer();
               throw new Error(payload.message || 'Erro no processamento da resposta.');
             }
           }
         }
+        clearStreamFlushTimer();
       } else {
         const data = await res.json();
         finalReplyText = data.reply || 'Operação processada.';
@@ -1413,193 +1956,24 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
       );
       showNotification(displayMsg, 'error');
     } finally {
+      clearStreamFlushTimer();
       abortControllerRef.current = null;
       setIsLoading(false);
-      setStreamingStatus('');
       setTimeout(() => inputRef.current?.focus(), 80);
     }
   };
 
-  // Financial numbers & markdown formatting: Green for positive/revenues, Red for negative/expenses
-  // CRITICAL: Vehicle plates (ex: TYU-0E16, ABC-1234) are strictly protected so they are NEVER colored red as negative numbers!
-  const highlightFormatting = (str: string, contextHint: string = '') => {
-    if (!str) return '';
+  const handlePreviewImage = useCallback((url: string) => {
+    setSelectedPreviewImage(url);
+  }, []);
 
-    // Step 1: Detect and protect Brazilian license plates FIRST
-    // Matches Mercosul (ex: TYU-0E16, TYU 0E16, TYU0E16, BRA2E19) and Legacy (ex: ABC-1234, ABC 1234)
-    const plateTokens: { [key: string]: string } = {};
-    let plateCounter = 0;
-
-    const plateRegex = /\b([a-zA-Z]{3}\s*[-–—]?\s*[0-9][a-zA-Z0-9][0-9]{2}|[a-zA-Z]{3}\s*[-–—]?\s*[0-9]{4})\b/g;
-
-    let preprocessed = str.replace(plateRegex, (match) => {
-      // Normalize plate display to standard hyphenated uppercase: ABC-1234 or TYU-0E16
-      const cleanUpper = match.toUpperCase().replace(/\s+/g, '');
-      let normalizedPlate = cleanUpper;
-      if (!cleanUpper.includes('-') && cleanUpper.length === 7) {
-        normalizedPlate = `${cleanUpper.substring(0, 3)}-${cleanUpper.substring(3)}`;
-      }
-      const token = `___VEHICLE_PLATE_TOKEN_${plateCounter++}___`;
-      plateTokens[token] = `<span class="inline-flex items-center gap-1 font-mono font-bold tracking-wider text-cyan-300 bg-slate-900/90 px-1.5 py-0.5 rounded border border-cyan-500/40 shadow-xs uppercase not-italic text-[11px] whitespace-nowrap"><span class="w-1.5 h-1.5 rounded-full bg-cyan-400 inline-block"></span>${normalizedPlate}</span>`;
-      return token;
-    });
-
-    // Step 2: Bold **text**
-    let formatted = preprocessed.replace(/\*\*(.*?)\*\*/g, '<strong class="font-bold text-white">$1</strong>');
-
-    // Step 3: Financial contextual tags & Monetary amounts
-    const expenseRegex = /(despesa|despesas|gasto|gastos|oficina|manutenç|parcela|parcelas|financiamento|financiamentos|saída|saida|saídas|saidas|prejuízo|prejuizo|déficit|deficit|dívida|divida|custo|custos|débito|debito|pneu|pneus|seguro|ipva|revis|reparo|reparos|conserto|consertos|pendente|pagar|pago|pagamento)/i;
-    const revenueRegex = /(receita|receitas|entrada|entradas|aluguel|aluguéis|alugueis|locaç|lucro|lucros|superávit|superavit|faturamento|ganho|ganhos|saldo\s+positivo|receber|recebido)/i;
-
-    const combinedContext = (str + ' ' + contextHint).toLowerCase();
-    const isContextExpense = expenseRegex.test(combinedContext);
-    const isContextRevenue = revenueRegex.test(combinedContext);
-
-    // Strictly match currency amounts with boundaries:
-    // With explicit R$: [+-]? R$ [+-]? 1.200,00 | (R$ 500,00)
-    // Or standalone signed numbers with word boundaries: +1.200,00 | -790,00 | 1.200 reais
-    const moneyRegex = /([+\-−]?\s*R\$\s*[+\-−]?\s*[\d.,]+|\(\s*R\$\s*[\d.,]+\s*\)|(?<=^|[\s(])[+\-−]\s*[\d.,]+(?:\s*reais)?(?=$|[\s),.;:!])|(?<=^|[\s(])[\d.,]+\s*reais(?=$|[\s),.;:!]))/gi;
-
-    formatted = formatted.replace(moneyRegex, (match) => {
-      const isExplicitNegative = match.includes('-') || match.includes('−') || (match.startsWith('(') && match.endsWith(')'));
-      const isExplicitPositive = match.includes('+');
-
-      if (isExplicitNegative || (!isExplicitPositive && isContextExpense && !isContextRevenue)) {
-        return `<span class="inline-flex items-center font-mono font-bold text-rose-400 bg-rose-950/60 px-1.5 py-0.5 rounded border border-rose-500/40 whitespace-nowrap shadow-xs">${match}</span>`;
-      } else {
-        return `<span class="inline-flex items-center font-mono font-bold text-emerald-400 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-500/40 whitespace-nowrap shadow-xs">${match}</span>`;
-      }
-    });
-
-    // Step 4: Restore protected vehicle plate tokens
-    Object.keys(plateTokens).forEach((token) => {
-      formatted = formatted.replace(new RegExp(token, 'g'), plateTokens[token]);
-    });
-
-    return formatted;
-  };
-
-  // Render markdown-like formatting with full block support (tables, lists, paragraphs, currency badges)
-  const renderFormattedText = (rawText: string) => {
-    if (!rawText) return null;
-
-    // Parse blocks: separates markdown tables from regular text/list blocks
-    const lines = rawText.split('\n');
-    interface ContentBlock {
-      type: 'table' | 'text';
-      lines: string[];
-    }
-    const blocks: ContentBlock[] = [];
-    let currentTable: string[] = [];
-    let currentText: string[] = [];
-
-    const flushText = () => {
-      if (currentText.length > 0) {
-        blocks.push({ type: 'text', lines: [...currentText] });
-        currentText = [];
-      }
-    };
-
-    const flushTable = () => {
-      if (currentTable.length > 0) {
-        // If table has at least 2 lines (header + data/separator), treat as table; otherwise fallback to text
-        if (currentTable.length >= 2) {
-          blocks.push({ type: 'table', lines: [...currentTable] });
-        } else {
-          currentText.push(...currentTable);
-        }
-        currentTable = [];
-      }
-    };
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-        flushText();
-        currentTable.push(trimmed);
-      } else {
-        flushTable();
-        currentText.push(line);
-      }
-    }
-    flushText();
-    flushTable();
-
-    return (
-      <div className="space-y-3 text-xs sm:text-[13px] leading-relaxed w-full min-w-0 break-words">
-        {blocks.map((block, bIdx) => {
-          if (block.type === 'table') {
-            const tableRows = block.lines;
-            const headerLine = tableRows[0];
-            const headerCells = headerLine.split('|').slice(1, -1).map(c => c.trim());
-            const dataRows = tableRows.slice(1).filter(r => !r.includes('---'));
-
-            return (
-              <div key={bIdx} className="w-full max-w-full overflow-x-auto my-2.5 rounded-xl border border-slate-700/80 bg-slate-950/70 shadow-md">
-                <table className="w-full table-auto text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="bg-slate-800/95 border-b border-slate-700 text-cyan-300 font-mono font-bold">
-                      {headerCells.map((hCell, hIdx) => (
-                        <th key={hIdx} className="px-2.5 py-2 text-[10px] sm:text-[11px] uppercase tracking-wider break-words whitespace-normal align-top">
-                          {hCell}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {dataRows.map((rowLine, rIdx) => {
-                      const cells = rowLine.split('|').slice(1, -1).map(c => c.trim());
-                      const rowContext = rowLine;
-                      return (
-                        <tr 
-                          key={rIdx} 
-                          className="hover:bg-slate-800/50 border-b border-slate-800/70 text-slate-200 transition-colors last:border-b-0"
-                        >
-                          {cells.map((cell, cIdx) => {
-                            const columnHeader = headerCells[cIdx] || '';
-                            const combinedContext = `${columnHeader} ${rowContext}`;
-                            return (
-                              <td key={cIdx} className="px-2.5 py-2 text-[11px] sm:text-xs font-mono break-words whitespace-normal align-top">
-                                <span dangerouslySetInnerHTML={{ __html: highlightFormatting(cell, combinedContext) }} />
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            );
-          }
-
-          // Text block
-          return (
-            <div key={bIdx} className="space-y-1.5 min-w-0 break-words">
-              {block.lines.map((p, pIdx) => {
-                if (!p.trim()) return <div key={pIdx} className="h-1" />;
-
-                // Bullet point
-                if (p.trim().startsWith('- ') || p.trim().startsWith('* ')) {
-                  const content = p.trim().substring(2);
-                  return (
-                    <div key={pIdx} className="flex items-start gap-2 pl-1 min-w-0">
-                      <span className="text-cyan-400 font-bold shrink-0 mt-0.5">•</span>
-                      <span className="min-w-0 break-words" dangerouslySetInnerHTML={{ __html: highlightFormatting(content) }} />
-                    </div>
-                  );
-                }
-
-                return (
-                  <p key={pIdx} className="min-w-0 break-words" dangerouslySetInnerHTML={{ __html: highlightFormatting(p) }} />
-                );
-              })}
-            </div>
-          );
-        })}
-      </div>
-    );
-  };
+  const handleDownloadReportCb = useCallback(
+    (rep: GeneratedReportPayload, fmt: 'pdf' | 'csv' | 'txt' | 'json') => {
+      triggerReportDownload(rep, fmt);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [financials.currentCash]
+  );
 
   const computedWidthStyle: React.CSSProperties = isFullscreen
     ? { width: '100%', maxWidth: '100%', height: 'calc(100vh - 80px)' }
@@ -1764,240 +2138,21 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
       </div>
 
       {/* 3. MESSAGE THREAD CONTAINER */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-5 space-y-4 bg-gradient-to-b from-slate-900 via-slate-900 to-slate-950">
-        {messages.map((msg) => {
-          const isUser = msg.role === 'user';
-          return (
-            <div
-              key={msg.id}
-              className={`flex items-start gap-2.5 sm:gap-3 w-full min-w-0 ${isUser ? 'justify-end' : 'justify-start'} animate-fade-in`}
-            >
-              {!isUser && (
-                <div className="h-8 w-8 rounded-lg bg-gradient-to-tr from-cyan-600 to-brand-500 flex items-center justify-center text-white shrink-0 shadow-md border border-cyan-400/30 mt-0.5">
-                  <Bot className="h-4 w-4" />
-                </div>
-              )}
-
-              <div className={`min-w-0 max-w-[92%] sm:max-w-[88%] flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-                <div
-                  className={`w-full min-w-0 overflow-hidden break-words rounded-2xl px-4 py-3 shadow-md ${
-                    isUser
-                      ? 'bg-gradient-to-br from-cyan-600 to-brand-600 text-white rounded-tr-xs border border-cyan-400/30'
-                      : 'bg-slate-800/90 text-slate-100 rounded-tl-xs border border-slate-700/80 shadow-inner'
-                  }`}
-                >
-                  {/* Render attachments in user message if any */}
-                  {msg.attachments && msg.attachments.length > 0 && (
-                    <div className="mb-2.5 flex flex-wrap gap-2">
-                      {msg.attachments.map((att, attIdx) => (
-                        att.isImage ? (
-                          <div 
-                            key={attIdx} 
-                            onClick={() => setSelectedPreviewImage(att.dataUrl)}
-                            className="group relative rounded-lg overflow-hidden border border-white/20 bg-black/50 cursor-pointer hover:border-cyan-400 transition-all shadow-md"
-                          >
-                            <img
-                              src={att.dataUrl}
-                              alt={att.name}
-                              className="h-24 w-auto max-w-[180px] object-cover group-hover:scale-105 transition-transform"
-                            />
-                            <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
-                              <Eye className="h-5 w-5 drop-shadow" />
-                            </div>
-                            <div className="absolute bottom-0 inset-x-0 bg-black/80 px-1.5 py-0.5 text-[9px] text-slate-200 truncate font-mono">
-                              {att.name}
-                            </div>
-                          </div>
-                        ) : att.isAudio || att.type.startsWith('audio/') ? (
-                          <div
-                            key={attIdx}
-                            className="flex flex-col gap-1.5 px-3 py-2 rounded-xl bg-slate-950/70 border border-white/20 text-white text-xs shadow-sm max-w-full"
-                          >
-                            <div className="flex items-center justify-between gap-2 text-[10px] text-cyan-200 font-mono">
-                              <span className="flex items-center gap-1 font-bold truncate">
-                                <Volume2 className="h-3.5 w-3.5 text-cyan-300 shrink-0" />
-                                {att.name}
-                              </span>
-                              <span className="text-slate-300 shrink-0">{(att.size / 1024).toFixed(0)} KB</span>
-                            </div>
-                            <audio controls src={att.dataUrl} className="h-8 w-full max-w-[240px]" />
-                          </div>
-                        ) : (
-                          <div 
-                            key={attIdx} 
-                            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-black/40 border border-white/20 text-white text-xs shadow-sm"
-                          >
-                            <FileText className="h-4 w-4 text-cyan-300 shrink-0" />
-                            <div className="truncate max-w-[150px] sm:max-w-[200px]">
-                              <p className="font-medium truncate text-[11px]">{att.name}</p>
-                              <p className="text-[9px] text-slate-400 font-mono">{(att.size / 1024).toFixed(0)} KB</p>
-                            </div>
-                          </div>
-                        )
-                      ))}
-                    </div>
-                  )}
-
-                  {isUser ? (
-                    <p className="text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap break-words">{msg.text}</p>
-                  ) : msg.isStreaming && !msg.text ? (
-                    <div className="flex items-center gap-1.5 py-1.5 px-1" aria-label="Carregando resposta">
-                      <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '0ms' }} />
-                      <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '150ms' }} />
-                      <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '300ms' }} />
-                    </div>
-                  ) : (
-                    renderFormattedText(msg.text)
-                  )}
-
-                  {/* Render generated downloadable reports if any (only when requested) */}
-                  {msg.generatedReports && msg.generatedReports.length > 0 && (
-                    <div className="mt-3 pt-2.5 border-t border-slate-700/80 space-y-2">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1 font-mono">
-                        <FileDown className="h-3.5 w-3.5 text-cyan-400" />
-                        Relatório Emitido para Download:
-                      </span>
-                      {msg.generatedReports.map((rep, rIdx) => (
-                        <div
-                          key={rIdx}
-                          className="p-2.5 rounded-xl bg-slate-900/95 border border-cyan-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-md"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-bold text-white truncate">{rep.title}</p>
-                            <p className="text-[10px] text-slate-400 font-mono">
-                              Formato fiel à resposta • Baixar novamente:
-                            </p>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => triggerReportDownload({ ...rep, fullMarkdownText: rep.fullMarkdownText || msg.text }, 'pdf')}
-                              className="px-2.5 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-[10px] font-bold font-mono flex items-center gap-1 transition-all cursor-pointer shadow-xs"
-                            >
-                              <Download className="h-3 w-3" />
-                              PDF
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => triggerReportDownload({ ...rep, fullMarkdownText: rep.fullMarkdownText || msg.text }, 'csv')}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 text-white text-[10px] font-bold font-mono flex items-center gap-1 transition-all cursor-pointer shadow-xs"
-                            >
-                              <Download className="h-3 w-3" />
-                              CSV
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => triggerReportDownload({ ...rep, fullMarkdownText: rep.fullMarkdownText || msg.text }, 'txt')}
-                              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 text-[10px] font-bold font-mono flex items-center gap-1 transition-all cursor-pointer"
-                            >
-                              TXT
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Render executed actions cards if any */}
-                  {msg.actionsExecuted && msg.actionsExecuted.length > 0 && (
-                    <div className="mt-3 pt-2.5 border-t border-slate-700/80 space-y-1.5">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1 font-mono">
-                        <CheckCircle2 className="h-3 w-3" />
-                        Ação Executada no Sistema:
-                      </span>
-                      {msg.actionsExecuted.map((act, aIdx) => (
-                        <div
-                          key={aIdx}
-                          className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-900/90 border border-emerald-500/30 text-xs text-slate-200"
-                        >
-                          <div className="flex items-center gap-1.5 truncate">
-                            <span className="font-bold text-white text-[11px]">{act.type}:</span>
-                            <span className="truncate text-slate-300 text-[11px]">{act.description}</span>
-                          </div>
-                          {act.targetTab && (
-                            <button
-                              onClick={() => onNavigateTab(act.targetTab)}
-                              className="text-[10px] font-bold text-cyan-400 hover:text-cyan-300 flex items-center gap-0.5 shrink-0 hover:underline cursor-pointer"
-                            >
-                              Ver na aba
-                              <ArrowRight className="h-3 w-3" />
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  {/* Render grounded Web Sources if internet search was used */}
-                  {msg.sources && msg.sources.length > 0 && (
-                    <div className="mt-3 pt-2.5 border-t border-slate-700/80 space-y-1.5">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1 font-mono">
-                        <Globe className="h-3 w-3" />
-                        Fontes consultadas na internet:
-                      </span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {msg.sources.map((src, sIdx) => (
-                          <a
-                            key={sIdx}
-                            href={src.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900/90 hover:bg-sky-950/80 border border-sky-500/30 hover:border-sky-400/60 text-[11px] text-sky-300 hover:text-sky-200 transition-colors max-w-[260px]"
-                          >
-                            <span className="truncate">{src.title}</span>
-                            <ExternalLink className="h-3 w-3 shrink-0" />
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Timestamp, Live Origin Badge & Classic Copy Response Shortcut */}
-                <div className="flex items-center gap-2 mt-1 px-1">
-                  <span className="text-[9.5px] text-slate-500 font-mono">
-                    {msg.timestamp}
-                  </span>
-                  {msg.origin === 'live' && (
-                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-500/30 text-[9.5px] font-mono text-emerald-300">
-                      <AudioLines className="h-2.5 w-2.5" />
-                      Ao Vivo
-                    </span>
-                  )}
-                  {!isUser && !msg.isStreaming && (
-                    <button
-                      type="button"
-                      onClick={() => handleCopyMessage(msg)}
-                      title="Copiar resposta"
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono transition-all cursor-pointer ${
-                        copiedMessageId === msg.id
-                          ? 'text-emerald-400 bg-emerald-950/60 border border-emerald-500/40'
-                          : 'text-slate-400 hover:text-white hover:bg-slate-800 border border-transparent hover:border-slate-700'
-                      }`}
-                    >
-                      {copiedMessageId === msg.id ? (
-                        <>
-                          <Check className="h-3 w-3 text-emerald-400" />
-                          <span>Copiado</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3" />
-                          <span>Copiar</span>
-                        </>
-                      )}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {isUser && (
-                <div className="h-8 w-8 rounded-lg bg-slate-800 flex items-center justify-center text-cyan-400 shrink-0 border border-slate-700 mt-0.5 shadow-sm">
-                  <User className="h-4 w-4" />
-                </div>
-              )}
-            </div>
-          );
-        })}
+      <div
+        ref={messagesContainerRef}
+        className="flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-5 space-y-4 bg-gradient-to-b from-slate-900 via-slate-900 to-slate-950"
+      >
+        {messages.map((msg) => (
+          <ChatMessageItem
+            key={msg.id}
+            msg={msg}
+            isCopied={copiedMessageId === msg.id}
+            onCopy={handleCopyMessage}
+            onPreviewImage={handlePreviewImage}
+            onDownloadReport={handleDownloadReportCb}
+            onNavigateTab={onNavigateTab}
+          />
+        ))}
 
         <div ref={messagesEndRef} />
       </div>
@@ -2337,19 +2492,18 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
         </div>
       )}
 
-      {/* Immersive Gemini Live Voice Overlay */}
-      <SkywalkerLiveOverlay
-        isOpen={isLiveOpen}
-        onClose={() => setIsLiveOpen(false)}
-        liveData={buildCompactLiveData()}
-        recentHistory={messages
-          .filter((m) => !m.isStreaming && m.text)
-          .slice(-8)
-          .map((m) => ({ role: m.role, text: m.text }))}
-        onExecuteLiveAction={handleExecuteLiveAction}
-        onCommitTurnToChat={handleCommitLiveTurn}
-        showNotification={showNotification}
-      />
+      {/* Immersive Gemini Live Voice Overlay (only mounted when open to avoid idle work) */}
+      {isLiveOpen && (
+        <SkywalkerLiveOverlay
+          isOpen={isLiveOpen}
+          onClose={() => setIsLiveOpen(false)}
+          liveData={compactLiveData}
+          recentHistory={liveRecentHistory}
+          onExecuteLiveAction={handleExecuteLiveAction}
+          onCommitTurnToChat={handleCommitLiveTurn}
+          showNotification={showNotification}
+        />
+      )}
     </div>
   );
 };

@@ -14,6 +14,9 @@ export default defineConfig(() => {
         injectRegister: 'auto',
         manifest: false,
         workbox: {
+          skipWaiting: true,
+          clientsClaim: true,
+          cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff2}'],
           globIgnores: ['**/aistudio/**'],
           navigateFallbackDenylist: [/^\/api\//],

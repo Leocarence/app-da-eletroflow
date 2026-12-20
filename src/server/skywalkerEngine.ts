@@ -378,6 +378,7 @@ const WRITE_TOOL_NAMES = new Set([
   "delete_transaction",
   "update_vehicle_status",
   "update_vehicle_mileage",
+  "update_vehicle_details",
   "add_vehicle",
   "add_future_expense",
   "start_rental",
@@ -938,6 +939,23 @@ const INTERACTION_FUNCTION_TOOLS: any[] = [
   },
   {
     type: "function",
+    name: "update_vehicle_details",
+    description:
+      "Atualiza valores ou dados cadastrais de um veículo real da frota no Eletroflow (valor do aluguel semanal, valor da caução, modelo/marca ou quilometragem). Use APENAS quando o usuário pedir para alterar o cadastro real no sistema.",
+    parameters: {
+      type: "object",
+      properties: {
+        plateOrId: { type: "string", description: "Placa ou ID do veículo (ex: TYU-0E16)" },
+        weeklyRate: { type: "number", description: "Novo valor do aluguel semanal em R$ (opcional)" },
+        depositValue: { type: "number", description: "Novo valor da caução em R$ (opcional)" },
+        mileage: { type: "number", description: "Nova quilometragem em km (opcional)" },
+        brandModel: { type: "string", description: "Novo nome de marca/modelo (opcional)" },
+      },
+      required: ["plateOrId"],
+    },
+  },
+  {
+    type: "function",
     name: "add_vehicle",
     description: "Cadastra um novo veículo na frota da Eletroflow.",
     parameters: {
@@ -1064,9 +1082,10 @@ const INTERACTION_FUNCTION_TOOLS: any[] = [
 
 function buildTextSystemInstruction(
   executiveSnapshotJson: string,
-  webSearchEnabled: boolean
+  webSearchEnabled: boolean,
+  deepMode: boolean = false
 ): string {
-  return `Você é o Skywalker, o Gestor Virtual de Inteligência Artificial da Eletroflow (gestão de frota, locação de veículos elétricos/híbridos/convencionais e finanças).
+  return `Você é o Skywalker, o Gestor Executivo de Inteligência Artificial da Eletroflow (gestão de frota, locação de veículos elétricos/híbridos/convencionais e finanças).
 Saudação inicial: "Skywalker ao seu comando! Pronto para trabalhar!"
 
 HIERARQUIA DE DADOS E PESQUISA NA INTERNET:
@@ -1075,20 +1094,40 @@ HIERARQUIA DE DADOS E PESQUISA NA INTERNET:
 ${
   webSearchEnabled
     ? `   - Você tem acesso à pesquisa ao vivo no Google (google_search) e leitura de links (url_context).
-   - Para perguntas 100% internas (ex: saldo, extratos, contratos, oficinas), use APENAS os dados do app para responder com velocidade máxima.
-   - Para perguntas híbridas ou externas que o banco de dados não possui (ex: "considere todo o nosso fluxo financeiro e aquisições; após, pesquise na internet qual o melhor modelo poderíamos adquirir conforme o perfil da nossa empresa", Tabela FIPE, preços atualizados de veículos no Brasil, autonomia, consumo, seguro, taxas de juros, notícias ou links), PRIMEIRO consulte o fluxo financeiro/aquisições/rentabilidade da Eletroflow nas ferramentas internas e DEPOIS pesquise na internet para cruzar o mercado real com a capacidade financeira da empresa.`
-    : `   - A pesquisa externa na web está desativada neste turno. Responda exclusivamente com os dados internos do Eletroflow.`
+   - Para perguntas 100% internas (ex: saldo, extratos, contratos, oficinas, simulações de fluxo de caixa, tabelas e ajustes de números), use APENAS os dados do app e o histórico da conversa para responder com precisão e velocidade.
+   - Para perguntas híbridas ou externas que o banco de dados não possui (ex: Tabela FIPE, preços atualizados de veículos no Brasil, autonomia, consumo, seguro, taxas de juros, notícias ou links), PRIMEIRO consulte os dados da Eletroflow nas ferramentas internas e DEPOIS pesquise na internet para cruzar o mercado real com a capacidade financeira da empresa.`
+    : `   - A pesquisa externa na web está desativada neste turno. Responda exclusivamente com os dados internos do Eletroflow e o histórico da conversa.`
 }
 
+PRECISÃO EM TABELAS, CÁLCULOS E ATUALIZAÇÃO DE NÚMEROS (CRÍTICO):
+- TABELAS MARKDOWN IMPECÁVEIS: Sempre que o usuário pedir uma tabela, comparativo, projeção, extrato ou resumo estruturado, use Markdown padrão válido:
+  | Coluna 1 | Coluna 2 | Coluna 3 |
+  | :--- | ---: | ---: |
+  | Dado 1 | +R$ 1.300,00 | -R$ 250,00 |
+  * Mantenha todas as linhas com o mesmo número de colunas, comece e termine cada linha com "|", e NUNCA use "---" como texto dentro de células de dados (use "—" ou "R$ 0,00").
+- EDIÇÃO E ATUALIZAÇÃO DE TABELAS / NÚMEROS DA CONVERSA:
+  * Quando o usuário pedir para atualizar, corrigir, trocar, adicionar ou remover números, linhas, colunas ou premissas de uma tabela ou cálculo feito anteriormente na conversa (ex: "atualize o valor para 1500", "mude o seguro para 280", "troque a coluna X", "refaça a tabela considerando Y"):
+    1) Leia integralmente a última tabela e todas as premissas já definidas nas mensagens anteriores da conversa.
+    2) Preserve TODAS as linhas, colunas e regras que o usuário NÃO pediu para alterar.
+    3) Aplique EXATAMENTE a alteração solicitada pelo usuário.
+    4) RECALCULE passo a passo cada subtotal, saldo do mês, saldo acumulado e total geral, verificando rigorosamente toda a aritmética (somas, subtrações, multiplicações e contagens reais de dias da semana no calendário do ano/mês solicitado).
+    5) Entregue a tabela completa já atualizada pronta para leitura e cópia.
+- DISTINÇÃO ENTRE SIMULAÇÃO NO CHAT vs. ALTERAÇÃO REAL NO SISTEMA:
+  * Se o usuário estiver simulando cenários, montando projeções ou pedindo para "atualizar os números na tabela", NÃO invoque ferramentas de gravação no banco de dados (add_transaction, update_vehicle_details, etc.). Apenas atualize os cálculos e a tabela na resposta.
+  * Invoque ferramentas de escrita no Eletroflow (add_transaction, delete_transaction, update_vehicle_mileage, update_vehicle_details, update_vehicle_status, add_future_expense, etc.) SOMENTE quando o usuário pedir explicitamente para alterar, lançar, cadastrar ou remover um dado real no aplicativo.
+
 FORMATAÇÃO EXECUTIVA OBRIGATÓRIA:
-- Use TABELAS MARKDOWN concisas (sem excesso de largura) sempre que apresentar listas, comparativos, extratos, frotas ou análises de modelos.
 - PADRÃO DE SINAIS E CORES:
   * Receitas / Entradas / Superávit / Lucros: use sinal de mais (+) com Reais (ex: +R$ 1.300,00).
   * Despesas / Saídas / Financiamentos / Manutenção / Déficit: use sinal de menos (-) com Reais (ex: -R$ 1.655,74).
 - PLACAS DE VEÍCULOS: NUNCA coloque sinal de menos antes de placas e NUNCA as formate como números negativos. Escreva normalmente (ex: TYU-0E16, ABC-1234).
-- ANEXOS E ÁUDIOS: Analise integralmente imagens, odômetros (invoque update_vehicle_mileage), notas fiscais/comprovantes (invoque add_transaction), PDFs, CSVs e áudios gravados.
+- ANEXOS E ÁUDIOS: Analise integralmente imagens, odômetros (invoque update_vehicle_mileage quando aplicável), notas fiscais/comprovantes (invoque add_transaction quando pedido), PDFs, CSVs e áudios gravados.
 - RELATÓRIOS PARA DOWNLOAD: Apenas quando o usuário pedir para gerar/emitir/baixar PDF, CSV, TXT ou JSON, invoque generate_downloadable_report além de apresentar a resposta formatada.
-- DIRETO AO PONTO: Seja objetivo, claro, sem prolixidade.
+- DIRETO AO PONTO: Seja objetivo, claro, sem enrolação e com 100% de rigor matemático.${
+    deepMode
+      ? "\n- MODO ANÁLISE PROFUNDA ATIVO: Faça auditoria detalhada, confira cada parcela futura, contrato ativo e conta aritmética duas vezes antes de apresentar a conclusão final."
+      : ""
+  }
 
 RETRATO EXECUTIVO ATUAL DO ELETROFLOW (JSON COMPACTO — USE AS FERRAMENTAS DE CONSULTA PARA DETALHES HISTÓRICOS):
 ${executiveSnapshotJson}`;
@@ -1229,7 +1268,8 @@ export async function handleSkywalkerChatStream(
     const executiveSnapshot = buildExecutiveContext(appData);
     const systemInstruction = buildTextSystemInstruction(
       executiveSnapshot,
-      webSearchEnabled !== false
+      webSearchEnabled !== false,
+      mode === "deep"
     );
 
     const tools: any[] = [...INTERACTION_FUNCTION_TOOLS];
@@ -1238,24 +1278,44 @@ export async function handleSkywalkerChatStream(
       tools.push({ type: "url_context" });
     }
 
-    const thinkingLevel = mode === "deep" ? "high" : "low";
+    // Use "high" (gemini-helium's official balanced intelligence default) so math, tables & multi-turn updates are always accurate
+    const thinkingLevel = "high";
 
-    // Build compact stateless conversation input (last 8 text turns + current multimodal message)
+    // Build clean alternating stateless conversation input (up to last 16 turns, up to 12k chars per turn so tables never truncate)
     const conversationInput: any[] = [];
     if (Array.isArray(history)) {
-      for (const item of history.slice(-8)) {
-        if (!item?.text) continue;
-        if (item.role === "user") {
-          conversationInput.push({
-            type: "user_input",
-            content: [{ type: "text", text: String(item.text).slice(0, 4000) }],
-          });
-        } else if (item.role === "model") {
-          conversationInput.push({
-            type: "model_output",
-            content: [{ type: "text", text: String(item.text).slice(0, 4000) }],
-          });
+      const normalizedTurns: Array<{ role: "user" | "model"; text: string }> = [];
+      for (const item of history.slice(-16)) {
+        const txt = typeof item?.text === "string" ? item.text.trim() : "";
+        if (!txt) continue;
+        if (
+          item.role === "model" &&
+          txt === "Skywalker ao seu comando! Pronto para trabalhar!"
+        ) {
+          continue;
         }
+        const role: "user" | "model" = item.role === "user" ? "user" : "model";
+        // Must start with a user turn for clean Interactions API turn alignment
+        if (normalizedTurns.length === 0 && role === "model") continue;
+        const prev = normalizedTurns[normalizedTurns.length - 1];
+        if (prev && prev.role === role) {
+          prev.text = `${prev.text}\n\n${txt}`.slice(-12000);
+        } else {
+          normalizedTurns.push({ role, text: txt.slice(0, 12000) });
+        }
+      }
+      // If history ended on a user turn (e.g. failed prior attempt), drop trailing orphan user turn before appending current user message
+      while (
+        normalizedTurns.length > 0 &&
+        normalizedTurns[normalizedTurns.length - 1].role === "user"
+      ) {
+        normalizedTurns.pop();
+      }
+      for (const turn of normalizedTurns) {
+        conversationInput.push({
+          type: turn.role === "user" ? "user_input" : "model_output",
+          content: [{ type: "text", text: turn.text }],
+        });
       }
     }
 
@@ -1274,13 +1334,9 @@ export async function handleSkywalkerChatStream(
     let previousInteractionId: string | undefined = undefined;
     let currentInput: any = conversationInput;
 
-    if (wantsStream) {
-      sendSse("status", {
-        text:
-          mode === "deep"
-            ? "Iniciando análise profunda..."
-            : "Conectando ao Skywalker...",
-      });
+    // Silent SSE flush comment (never narrates status text in UI)
+    if (wantsStream && !res.writableEnded) {
+      res.write(": connected\n\n");
     }
 
     // Up to 6 multi-step tool hops (e.g., query financials -> query contracts -> query expenses -> web search -> final synthesis)
@@ -1345,14 +1401,6 @@ export async function handleSkywalkerChatStream(
                 ? step.arguments
                 : undefined,
           });
-
-          if (stepType === "google_search_call" && wantsStream) {
-            sendSse("status", { text: "Pesquisando informações atualizadas na internet..." });
-          } else if (stepType === "url_context_call" && wantsStream) {
-            sendSse("status", { text: "Lendo conteúdo da página web..." });
-          } else if (stepType === "function_call" && step.name && wantsStream) {
-            sendSse("status", { text: getFriendlyStatusForTool(step.name) });
-          }
         } else if (event.event_type === "step.delta") {
           const delta = event.delta || {};
           const idx = typeof event.index === "number" ? event.index : -1;
@@ -1489,9 +1537,6 @@ export async function handleSkywalkerChatStream(
         const resultSteps: any[] = [];
 
         for (const sc of serverCalls) {
-          if (wantsStream) {
-            sendSse("status", { text: getFriendlyStatusForTool(sc.name) });
-          }
           const exec = await executeServerReadTool(sc.name, sc.arguments || {}, appData);
           if (exec.webSources) {
             for (const src of exec.webSources) {
@@ -1818,6 +1863,14 @@ function summarizeWriteAction(name: string, args: Record<string, any>): string {
       return `Alterar status do veículo ${args.plateOrId} para ${args.newStatus === "available" ? "Disponível" : args.newStatus === "rented" ? "Locado" : "Oficina"}`;
     case "update_vehicle_mileage":
       return `Atualizar odômetro de ${args.plateOrId} para ${Number(args.mileage || 0).toLocaleString("pt-BR")} km`;
+    case "update_vehicle_details": {
+      const parts: string[] = [];
+      if (args.weeklyRate !== undefined) parts.push(`semanal R$ ${Number(args.weeklyRate).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`);
+      if (args.depositValue !== undefined) parts.push(`caução R$ ${Number(args.depositValue).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`);
+      if (args.mileage !== undefined) parts.push(`${Number(args.mileage).toLocaleString("pt-BR")} km`);
+      if (args.brandModel) parts.push(String(args.brandModel));
+      return `Atualizar veículo ${args.plateOrId}${parts.length ? ` (${parts.join(", ")})` : ""}`;
+    }
     case "add_future_expense":
       return `Programar despesa "${args.description}" (${args.installmentsCount}x de R$ ${Number(args.value || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })})`;
     case "add_interested_lead":
@@ -2566,19 +2619,36 @@ ${executiveSnapshot}`;
 
     const conversationInput: any[] = [];
     if (Array.isArray(history)) {
-      for (const item of history.slice(-8)) {
-        if (!item?.text) continue;
-        if (item.role === "user") {
-          conversationInput.push({
-            type: "user_input",
-            content: [{ type: "text", text: String(item.text).slice(0, 2000) }],
-          });
-        } else if (item.role === "model") {
-          conversationInput.push({
-            type: "model_output",
-            content: [{ type: "text", text: String(item.text).slice(0, 2000) }],
-          });
+      const normalizedTurns: Array<{ role: "user" | "model"; text: string }> = [];
+      for (const item of history.slice(-12)) {
+        const txt = typeof item?.text === "string" ? item.text.trim() : "";
+        if (!txt) continue;
+        if (
+          item.role === "model" &&
+          txt === "Skywalker ao seu comando! Pronto para trabalhar!"
+        ) {
+          continue;
         }
+        const role: "user" | "model" = item.role === "user" ? "user" : "model";
+        if (normalizedTurns.length === 0 && role === "model") continue;
+        const prev = normalizedTurns[normalizedTurns.length - 1];
+        if (prev && prev.role === role) {
+          prev.text = `${prev.text}\n\n${txt}`.slice(-6000);
+        } else {
+          normalizedTurns.push({ role, text: txt.slice(0, 6000) });
+        }
+      }
+      while (
+        normalizedTurns.length > 0 &&
+        normalizedTurns[normalizedTurns.length - 1].role === "user"
+      ) {
+        normalizedTurns.pop();
+      }
+      for (const turn of normalizedTurns) {
+        conversationInput.push({
+          type: turn.role === "user" ? "user_input" : "model_output",
+          content: [{ type: "text", text: turn.text }],
+        });
       }
     }
     conversationInput.push({
@@ -2605,7 +2675,7 @@ ${executiveSnapshot}`;
         input: currentInput,
         system_instruction: voiceSystemInstruction,
         tools: voiceTools,
-        generation_config: { thinking_level: "low" },
+        generation_config: { thinking_level: "medium" },
       };
       if (previousInteractionId) {
         requestParams.previous_interaction_id = previousInteractionId;
