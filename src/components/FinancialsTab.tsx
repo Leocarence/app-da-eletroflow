@@ -1,6 +1,7 @@
-import React, { useState, useMemo } from 'react';
+import React, { Suspense, useState, useMemo } from 'react';
 import { motion } from 'motion/react';
 import { getEffectiveWeeklyRate } from '../utils/rentalDiscount';
+import { computeFinancialSummary } from '../services/financialCalculator';
 import { 
   DollarSign, 
   Car, 
@@ -27,7 +28,8 @@ import {
   Filter,
   Coins,
   Scale,
-  Wrench
+  Wrench,
+  Download
 } from 'lucide-react';
 import { Vehicle, FutureExpense, Transaction, Rental } from '../types';
 import { getBrasiliaDateStr } from '../utils/dateUtils';
@@ -37,14 +39,19 @@ import {
   getWeekdayName, 
   WEEKDAY_OPTIONS 
 } from './RentalsTab';
-import { 
-  FutureExpensesForecastModal, 
-  MonthProjectionData, 
+import type {
+  MonthProjectionData,
   ProjectedExpenseItem,
   MonthRevenueProjectionData,
   ProjectedRevenueItem
 } from './FutureExpensesForecastModal';
-import { PeriodFilterAutonomousView } from './PeriodFilterAutonomousView';
+
+const FutureExpensesForecastModal = React.lazy(() =>
+  import('./FutureExpensesForecastModal').then((m) => ({ default: m.FutureExpensesForecastModal }))
+);
+const PeriodFilterAutonomousView = React.lazy(() =>
+  import('./PeriodFilterAutonomousView').then((m) => ({ default: m.PeriodFilterAutonomousView }))
+);
 
 interface FinancialsTabProps {
   vehicles: Vehicle[];
@@ -103,33 +110,9 @@ export function FinancialsTab({
     return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(val);
   };
 
-  // 1. CASH BALANCE (computed from all historical non-deleted transactions)
+  // 1. CASH BALANCE (single source of truth via financialCalculator)
   const cashBalance = useMemo(() => {
-    const todayStr = getBrasiliaDateStr();
-    const effectiveTransactions = transactions.filter(t => t.date <= todayStr);
-
-    const totalRevenues = effectiveTransactions
-      .filter((t) => t.type === 'receita')
-      .reduce((sum, t) => sum + t.value, 0);
-
-    const totalExpenses = effectiveTransactions
-      .filter((t) => t.type === 'despesa')
-      .reduce((sum, t) => sum + t.value, 0);
-
-    const caucoesReceived = effectiveTransactions
-      .filter((t) => t.type === 'caucao_recebido')
-      .reduce((sum, t) => sum + t.value, 0);
-
-    const caucoesReturned = effectiveTransactions
-      .filter((t) => t.type === 'caucao_devolvido')
-      .reduce((sum, t) => sum + t.value, 0);
-
-    const caucoesRetained = effectiveTransactions
-      .filter((t) => t.type === 'receita' && (t.category === 'Retenção de Caução' || t.category.includes('Retenção')))
-      .reduce((sum, t) => sum + t.value, 0);
-
-    const netCaucao = Math.max(0, caucoesReceived - caucoesReturned - caucoesRetained);
-    return totalRevenues + netCaucao - totalExpenses;
+    return computeFinancialSummary(transactions).currentCash;
   }, [transactions]);
 
   // 2. ASSETS: Sum of all non-deleted vehicles' estimated market value
@@ -1325,40 +1308,90 @@ export function FinancialsTab({
     };
   }, [transactions]);
 
+  const handleExportFinancialSummaryCSV = () => {
+    const todayStr = getBrasiliaDateStr();
+    const netPatrimony =
+      cashBalance +
+      totalAssetsValue -
+      consolidatedLiabilitiesBreakdown.total -
+      floatingLiabilitiesValue -
+      generalTotals.netCaucao;
+
+    const rows: string[][] = [
+      ['Indicador Financeiro', 'Valor (R$)'],
+      ['Data de Referência', todayStr],
+      ['Dinheiro em Caixa (Saldo Real)', cashBalance.toFixed(2)],
+      ['Faturamento Geral Acumulado', generalTotals.revenueSum.toFixed(2)],
+      ['Despesas Gerais Efetivadas', generalTotals.expenseSum.toFixed(2)],
+      ['  - Financiamentos Efetivados', generalTotals.financingSum.toFixed(2)],
+      ['  - Manutenções Efetivadas', generalTotals.maintenanceSum.toFixed(2)],
+      ['  - Outras Despesas', generalTotals.otherExpenseSum.toFixed(2)],
+      ['Cauções em Custódia (Passivo)', generalTotals.netCaucao.toFixed(2)],
+      ['Patrimônio Estimado em Veículos', totalAssetsValue.toFixed(2)],
+      ['Passivos Consolidados (Total)', consolidatedLiabilitiesBreakdown.total.toFixed(2)],
+      ['  - Financiamento Pendente', consolidatedLiabilitiesBreakdown.financing.toFixed(2)],
+      ['  - IPVA Pendente', consolidatedLiabilitiesBreakdown.ipva.toFixed(2)],
+      ['  - Seguro Pendente', consolidatedLiabilitiesBreakdown.insurance.toFixed(2)],
+      ['Passivos Flutuantes', floatingLiabilitiesValue.toFixed(2)],
+      ['Patrimônio Líquido Estimado', netPatrimony.toFixed(2)],
+      ['', ''],
+      ['Projeção 12 Meses - Mês', 'Receitas Previstas (R$);Despesas Previstas (R$);Saldo Líquido (R$)'],
+      ...next12MonthsNetProjection.map((m) => [
+        m.label,
+        `${m.revenueValue.toFixed(2)};${m.expenseValue.toFixed(2)};${m.netValue.toFixed(2)}`,
+      ]),
+    ];
+
+    const csv = '\uFEFF' + rows.map((r) => r.join(';')).join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fechamento_financeiro_eletroflow_${todayStr}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
   if (subView === 'forecast_report') {
     return (
-      <FutureExpensesForecastModal
-        isOpen={true}
-        isPageView={true}
-        onClose={() => {
-          setSubView('overview');
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-        monthsExpenseProjection={next12MonthsProjection}
-        monthsRevenueProjection={next12MonthsRevenueProjection}
-        vehicles={vehicles}
-        formatBRL={formatBRL}
-        initialTab={forecastReportTab}
-      />
+      <Suspense fallback={<div className="p-10 text-center text-xs font-semibold text-slate-400">Carregando projeção financeira...</div>}>
+        <FutureExpensesForecastModal
+          isOpen={true}
+          isPageView={true}
+          onClose={() => {
+            setSubView('overview');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          monthsExpenseProjection={next12MonthsProjection}
+          monthsRevenueProjection={next12MonthsRevenueProjection}
+          vehicles={vehicles}
+          formatBRL={formatBRL}
+          initialTab={forecastReportTab}
+        />
+      </Suspense>
     );
   }
 
   if (subView === 'period_filter') {
     return (
-      <PeriodFilterAutonomousView
-        onClose={() => {
-          setSubView('overview');
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-        vehicles={vehicles}
-        futureExpenses={futureExpenses}
-        transactions={transactions}
-        rentals={rentals || []}
-        formatBRL={formatBRL}
-        initialStartDate={resultStartDate}
-        initialEndDate={resultEndDate}
-        cashBalance={cashBalance}
-      />
+      <Suspense fallback={<div className="p-10 text-center text-xs font-semibold text-slate-400">Carregando filtro avançado por período...</div>}>
+        <PeriodFilterAutonomousView
+          onClose={() => {
+            setSubView('overview');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          vehicles={vehicles}
+          futureExpenses={futureExpenses}
+          transactions={transactions}
+          rentals={rentals || []}
+          formatBRL={formatBRL}
+          initialStartDate={resultStartDate}
+          initialEndDate={resultEndDate}
+          cashBalance={cashBalance}
+        />
+      </Suspense>
     );
   }
 
@@ -1387,8 +1420,18 @@ export function FinancialsTab({
           </p>
         </div>
 
-        {/* PROMINENT STANDALONE FEATURE BUTTON: FILTRO POR DIA/PERÍODO */}
-        <div className="relative z-10 shrink-0">
+        {/* ACTION BUTTONS: EXPORTAR FECHAMENTO + FILTRO AVANÇADO */}
+        <div className="relative z-10 shrink-0 flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleExportFinancialSummaryCSV}
+            className="inline-flex items-center gap-2 px-4 py-3 rounded-2xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-bold transition-all cursor-pointer"
+            title="Baixar planilha CSV com balanço patrimonial, caixa e projeção de 12 meses"
+          >
+            <Download className="h-4 w-4 text-slate-600" />
+            <span>Exportar CSV</span>
+          </button>
+
           <button
             type="button"
             id="open-period-filter-autonomous-btn"

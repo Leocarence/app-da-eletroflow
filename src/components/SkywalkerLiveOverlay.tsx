@@ -16,6 +16,13 @@ import {
   Loader2,
   Sparkles,
 } from 'lucide-react';
+import {
+  clearGestureUnlockedAudioCtx,
+  getGestureUnlockedAudioCtx,
+  unlockSkywalkerLiveAudio,
+} from '../utils/skywalkerAudioUnlock';
+
+export { unlockSkywalkerLiveAudio };
 
 export interface LiveWebSource {
   title: string;
@@ -104,28 +111,7 @@ const SILENT_KEEPALIVE_WAV = (() => {
   return `data:audio/wav;base64,${btoa(bin)}`;
 })();
 
-// Pre-unlocked native-rate AudioContext created synchronously inside the user's tap gesture (critical for iPhone Safari)
-let gestureUnlockedAudioCtx: AudioContext | null = null;
-
-export function unlockSkywalkerLiveAudio(): void {
-  try {
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    if (!AudioCtx) return;
-    if (!gestureUnlockedAudioCtx || gestureUnlockedAudioCtx.state === 'closed') {
-      // NEVER force a non-native sampleRate on iOS Safari — native hardware rate (48kHz/44.1kHz) prevents CoreAudio crashes
-      gestureUnlockedAudioCtx = new AudioCtx();
-    }
-    if (gestureUnlockedAudioCtx.state !== 'running') {
-      gestureUnlockedAudioCtx.resume().catch(() => {});
-    }
-    // Play a 1-sample silent buffer synchronously to unlock iOS WebAudio speaker routing
-    const buf = gestureUnlockedAudioCtx.createBuffer(1, 1, gestureUnlockedAudioCtx.sampleRate);
-    const src = gestureUnlockedAudioCtx.createBufferSource();
-    src.buffer = buf;
-    src.connect(gestureUnlockedAudioCtx.destination);
-    src.start(0);
-  } catch {}
-}
+// AudioContext gesture unlock is managed in ../utils/skywalkerAudioUnlock so this overlay stays lazy-loaded.
 
 // Downsample arbitrary Float32 PCM (e.g. 48kHz/44.1kHz on iPhone) to exact 16kHz Int16 PCM base64
 function float32To16kPcmBase64(input: Float32Array, inputSampleRate: number): string {
@@ -1355,9 +1341,7 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
     if (audioCtxRef.current) {
       const ctxToClose = audioCtxRef.current;
       audioCtxRef.current = null;
-      if (gestureUnlockedAudioCtx === ctxToClose) {
-        gestureUnlockedAudioCtx = null;
-      }
+      clearGestureUnlockedAudioCtx(ctxToClose);
       ctxToClose.close().catch(() => {});
     }
     inputAnalyserRef.current = null;
@@ -1418,9 +1402,10 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
 
         // 1. Reuse gesture-unlocked native-rate AudioContext (or create one at native hardware rate)
         const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        const preUnlocked = getGestureUnlockedAudioCtx();
         const audioCtx =
-          gestureUnlockedAudioCtx && gestureUnlockedAudioCtx.state !== 'closed'
-            ? gestureUnlockedAudioCtx
+          preUnlocked && preUnlocked.state !== 'closed'
+            ? preUnlocked
             : new AudioCtx();
         audioCtxRef.current = audioCtx;
         nextStartTimeRef.current = audioCtx.currentTime;

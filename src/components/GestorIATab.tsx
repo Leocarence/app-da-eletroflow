@@ -1,6 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import React, { Suspense, useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { 
   Vehicle, 
   Rental, 
@@ -51,15 +49,15 @@ import {
   Globe,
   AudioLines,
   Brain,
-  MoveHorizontal,
   StopCircle
 } from 'lucide-react';
-import {
-  SkywalkerLiveOverlay,
-  LiveTurnPayload,
-  unlockSkywalkerLiveAudio,
-} from './SkywalkerLiveOverlay';
+import type { LiveTurnPayload } from './SkywalkerLiveOverlay';
+import { unlockSkywalkerLiveAudio } from '../utils/skywalkerAudioUnlock';
 import { PwaInstallBanner } from './PwaInstallBanner';
+
+const SkywalkerLiveOverlay = React.lazy(() =>
+  import('./SkywalkerLiveOverlay').then((m) => ({ default: m.SkywalkerLiveOverlay }))
+);
 
 export interface GestorIATabProps {
   vehicles: Vehicle[];
@@ -935,7 +933,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
   };
 
   // Universal Report & File Downloader (PDF, CSV, TXT, JSON) matching the exact chat structure
-  const triggerReportDownload = (report: GeneratedReportPayload, targetFormat?: 'pdf' | 'csv' | 'txt' | 'json') => {
+  const triggerReportDownload = async (report: GeneratedReportPayload, targetFormat?: 'pdf' | 'csv' | 'txt' | 'json') => {
     const fmt = (targetFormat || report.format || 'pdf').toLowerCase() as 'pdf' | 'csv' | 'txt' | 'json';
     const baseName = (report.filename || report.title || 'relatorio_eletroflow')
       .toLowerCase()
@@ -959,6 +957,10 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
 
     try {
       if (fmt === 'pdf') {
+        const [{ jsPDF }, { default: autoTable }] = await Promise.all([
+          import('jspdf'),
+          import('jspdf-autotable'),
+        ]);
         const doc = new jsPDF({ orientation: maxCols > 5 ? 'landscape' : 'portrait', unit: 'mm', format: 'a4' });
         const pageWidth = doc.internal.pageSize.getWidth();
         const pageHeight = doc.internal.pageSize.getHeight();
@@ -1161,113 +1163,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     }
   };
 
-  // Dynamic Mouse & Touch 2D Resizing (Vertical + Lateral Width)
-  const [chatHeight, setChatHeight] = useState<number>(() => {
-    try {
-      const stored = localStorage.getItem('loca_skywalker_chat_height');
-      if (stored) {
-        const val = parseInt(stored, 10);
-        if (!isNaN(val) && val >= 420 && val <= 2400) return val;
-      }
-    } catch (_) {}
-    return 680;
-  });
-
-  const [widthPreset, setWidthPreset] = useState<'standard' | 'wide' | 'custom'>(() => {
-    try {
-      const stored = localStorage.getItem('loca_skywalker_chat_width_preset');
-      if (stored === 'standard' || stored === 'wide' || stored === 'custom') return stored;
-    } catch (_) {}
-    return 'standard';
-  });
-
-  const [chatWidth, setChatWidth] = useState<number>(() => {
-    try {
-      const stored = localStorage.getItem('loca_skywalker_chat_width');
-      if (stored) {
-        const val = parseInt(stored, 10);
-        if (!isNaN(val) && val >= 640 && val <= 2400) return val;
-      }
-    } catch (_) {}
-    return 1240;
-  });
-
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [isResizing, setIsResizing] = useState(false);
-  const [resizeAxis, setResizeAxis] = useState<'vertical' | 'left' | 'right' | 'corner' | null>(null);
-  const isResizingRef = useRef(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-
-  const applyWidthPreset = (preset: 'standard' | 'wide') => {
-    setIsFullscreen(false);
-    setWidthPreset(preset);
-    try {
-      localStorage.setItem('loca_skywalker_chat_width_preset', preset);
-    } catch (_) {}
-  };
-
-  const startResizing = (
-    e: React.MouseEvent | React.TouchEvent,
-    axis: 'vertical' | 'left' | 'right' | 'corner' = 'vertical'
-  ) => {
-    if (isFullscreen) return;
-    if ('button' in e && e.button !== 0) return;
-    e.preventDefault();
-    e.stopPropagation();
-
-    isResizingRef.current = true;
-    setIsResizing(true);
-    setResizeAxis(axis);
-
-    const startX = 'touches' in e ? e.touches[0].clientX : e.clientX;
-    const startY = 'touches' in e ? e.touches[0].clientY : e.clientY;
-    const startH = chatHeight;
-    const measuredW = containerRef.current?.getBoundingClientRect().width || chatWidth;
-
-    const onMove = (moveEvent: MouseEvent | TouchEvent) => {
-      if (!isResizingRef.current) return;
-      const currentX = 'touches' in moveEvent ? moveEvent.touches[0].clientX : moveEvent.clientX;
-      const currentY = 'touches' in moveEvent ? moveEvent.touches[0].clientY : moveEvent.clientY;
-
-      if (axis === 'vertical' || axis === 'corner') {
-        const deltaY = currentY - startY;
-        const newHeight = Math.max(420, Math.min(2400, Math.round(startH + deltaY)));
-        setChatHeight(newHeight);
-        try {
-          localStorage.setItem('loca_skywalker_chat_height', String(newHeight));
-        } catch (_) {}
-      }
-
-      if (axis === 'left' || axis === 'right' || axis === 'corner') {
-        const deltaX = currentX - startX;
-        // Centered container grows symmetrically, so multiplying by 2 keeps the edge glued to the cursor
-        const signedDelta = axis === 'left' ? -deltaX * 2 : deltaX * 2;
-        const maxViewportWidth = Math.max(760, window.innerWidth - 28);
-        const newWidth = Math.max(640, Math.min(maxViewportWidth, Math.round(measuredW + signedDelta)));
-        setWidthPreset('custom');
-        setChatWidth(newWidth);
-        try {
-          localStorage.setItem('loca_skywalker_chat_width_preset', 'custom');
-          localStorage.setItem('loca_skywalker_chat_width', String(newWidth));
-        } catch (_) {}
-      }
-    };
-
-    const onEnd = () => {
-      isResizingRef.current = false;
-      setIsResizing(false);
-      setResizeAxis(null);
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onEnd);
-      window.removeEventListener('touchmove', onMove);
-      window.removeEventListener('touchend', onEnd);
-    };
-
-    window.addEventListener('mousemove', onMove, { passive: false });
-    window.addEventListener('mouseup', onEnd);
-    window.addEventListener('touchmove', onMove, { passive: false });
-    window.addEventListener('touchend', onEnd);
-  };
 
   // Persist chat history ONLY when not actively streaming (prevents 300+ synchronous localStorage writes per reply)
   useEffect(() => {
@@ -1975,47 +1871,14 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
     [financials.currentCash]
   );
 
-  const computedWidthStyle: React.CSSProperties = isFullscreen
-    ? { width: '100%', maxWidth: '100%', height: 'calc(100vh - 80px)' }
-    : widthPreset === 'wide'
-    ? { width: '100%', maxWidth: '96vw', height: `${chatHeight}px` }
-    : widthPreset === 'custom'
-    ? { width: '100%', maxWidth: `min(${chatWidth}px, 96vw)`, height: `${chatHeight}px` }
-    : { width: '100%', maxWidth: '1240px', height: `${chatHeight}px` };
-
   return (
     <div
-      ref={containerRef}
-      style={computedWidthStyle}
-      className={`relative mx-auto flex flex-col bg-slate-900 border border-slate-800 rounded-2xl shadow-premium-2xl overflow-hidden animate-fade-in font-sans transition-[height,max-width] duration-150 ${
-        isResizing ? 'select-none transition-none ring-1 ring-cyan-500/40' : ''
+      className={`relative mx-auto flex flex-col bg-slate-900 border border-slate-800 rounded-2xl shadow-premium-2xl overflow-hidden animate-fade-in font-sans w-full ${
+        isFullscreen
+          ? 'max-w-full h-[calc(100vh-80px)]'
+          : 'max-w-6xl h-[calc(100vh-148px)] min-h-[540px] max-h-[860px]'
       }`}
     >
-      {/* LATERAL LEFT & RIGHT DRAG RESIZE HANDLES (Desktop / Tablet) */}
-      {!isFullscreen && (
-        <>
-          <div
-            onMouseDown={(e) => startResizing(e, 'left')}
-            onTouchStart={(e) => startResizing(e, 'left')}
-            title="Arraste lateralmente para ajustar a largura da janela do chat"
-            className={`hidden md:flex absolute left-0 top-14 bottom-6 w-2 z-30 cursor-ew-resize items-center justify-center group transition-colors ${
-              resizeAxis === 'left' ? 'bg-cyan-500/35' : 'hover:bg-cyan-500/20'
-            }`}
-          >
-            <div className="w-0.5 h-12 rounded-full bg-slate-600/60 group-hover:bg-cyan-400 transition-colors" />
-          </div>
-          <div
-            onMouseDown={(e) => startResizing(e, 'right')}
-            onTouchStart={(e) => startResizing(e, 'right')}
-            title="Arraste lateralmente para ajustar a largura da janela do chat"
-            className={`hidden md:flex absolute right-0 top-14 bottom-6 w-2 z-30 cursor-ew-resize items-center justify-center group transition-colors ${
-              resizeAxis === 'right' ? 'bg-cyan-500/35' : 'hover:bg-cyan-500/20'
-            }`}
-          >
-            <div className="w-0.5 h-12 rounded-full bg-slate-600/60 group-hover:bg-cyan-400 transition-colors" />
-          </div>
-        </>
-      )}
 
       {/* 1. TOP EXECUTIVE HEADER */}
       <div className="px-4 sm:px-5 py-3 bg-gradient-to-r from-slate-950 via-slate-900 to-slate-950 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
@@ -2055,44 +1918,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
             </span>
           </div>
 
-          {/* Width Presets (Desktop/Tablet) */}
-          <div className="hidden md:flex items-center bg-slate-800/70 rounded-lg border border-slate-700/60 p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => applyWidthPreset('standard')}
-              title="Largura padrão"
-              className={`px-2 py-1 rounded-md font-medium transition-colors cursor-pointer ${
-                !isFullscreen && widthPreset === 'standard'
-                  ? 'bg-slate-700 text-white'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Padrão
-            </button>
-            <button
-              type="button"
-              onClick={() => applyWidthPreset('wide')}
-              title="Expandir lateralmente (Largo)"
-              className={`px-2 py-1 rounded-md font-medium flex items-center gap-1 transition-colors cursor-pointer ${
-                !isFullscreen && (widthPreset === 'wide' || widthPreset === 'custom')
-                  ? 'bg-cyan-600/30 text-cyan-200 border border-cyan-500/30'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <MoveHorizontal className="h-3 w-3" />
-              Largo
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleOpenLiveVoice}
-            title="Iniciar Conversa ao Vivo por Voz (estilo Gemini Live)"
-            className="px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-emerald-600 via-cyan-600 to-blue-600 hover:from-emerald-500 hover:via-cyan-500 hover:to-blue-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-md shadow-cyan-500/20 cursor-pointer transition-all active:scale-95"
-          >
-            <AudioLines className="h-3.5 w-3.5" />
-            <span>Ao Vivo</span>
-          </button>
+          {/* Clean single header controls (Ao Vivo lives in the toolbar above composer) */}
 
           <button
             type="button"
@@ -2423,47 +2249,12 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
           <div className="flex items-center justify-between text-[10px] text-slate-500 px-1 font-mono">
             <span>
               <strong className="text-slate-400 font-bold">Enter</strong> envia •{' '}
-              <strong className="text-slate-400 font-bold">Ao Vivo</strong> conversa por voz em tempo real • Arraste bordas para redimensionar
+              <strong className="text-slate-400 font-bold">Conversar ao Vivo</strong> ativa voz em tempo real
             </span>
             <span className="hidden md:inline">Dados do App + Pesquisa Web + Relatórios PDF/CSV</span>
           </div>
         </form>
       </div>
-
-      {/* 5. INTERACTIVE 2D RESIZE HANDLE BAR & CORNER GRIP */}
-      {!isFullscreen && (
-        <div
-          onMouseDown={(e) => startResizing(e, 'vertical')}
-          onTouchStart={(e) => startResizing(e, 'vertical')}
-          title="Arraste para redimensionar a altura (ou arraste as bordas laterais / canto para ajustar largura e altura)"
-          className={`relative group h-6 bg-slate-950 border-t border-slate-800/80 cursor-ns-resize flex items-center justify-center gap-2 transition-all select-none shrink-0 ${
-            isResizing ? 'bg-cyan-950/70 border-cyan-500/60' : 'hover:bg-cyan-950/40 hover:border-slate-700'
-          }`}
-        >
-          <div className="w-8 h-1 rounded-full bg-slate-700 group-hover:bg-cyan-400 transition-colors" />
-          <span className="text-[9px] text-slate-400 group-hover:text-cyan-300 font-mono tracking-widest uppercase transition-colors flex items-center gap-1.5 font-bold">
-            ↕↔ Arraste bordas ou canto para redimensionar
-            {isResizing && (
-              <span className="text-cyan-400 bg-cyan-950 px-1.5 py-0.2 rounded border border-cyan-500/40">
-                {widthPreset === 'custom' ? `${chatWidth}×${chatHeight}px` : `${chatHeight}px`}
-              </span>
-            )}
-          </span>
-          <div className="w-8 h-1 rounded-full bg-slate-700 group-hover:bg-cyan-400 transition-colors" />
-
-          {/* Bottom-right 2D corner grip (resizes width + height simultaneously) */}
-          <div
-            onMouseDown={(e) => startResizing(e, 'corner')}
-            onTouchStart={(e) => startResizing(e, 'corner')}
-            title="Arraste para redimensionar largura e altura simultaneamente"
-            className="absolute right-2 bottom-1 w-4 h-4 cursor-nwse-resize flex flex-col justify-end items-end gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity"
-          >
-            <div className="w-3 h-0.5 bg-cyan-400/80 rounded-full" />
-            <div className="w-2 h-0.5 bg-cyan-400/80 rounded-full" />
-            <div className="w-1 h-0.5 bg-cyan-400/80 rounded-full" />
-          </div>
-        </div>
-      )}
 
       {/* Fullscreen Image Preview Modal */}
       {selectedPreviewImage && (
@@ -2492,17 +2283,19 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
         </div>
       )}
 
-      {/* Immersive Gemini Live Voice Overlay (only mounted when open to avoid idle work) */}
+      {/* Immersive Gemini Live Voice Overlay (lazy-loaded and only mounted when open) */}
       {isLiveOpen && (
-        <SkywalkerLiveOverlay
-          isOpen={isLiveOpen}
-          onClose={() => setIsLiveOpen(false)}
-          liveData={compactLiveData}
-          recentHistory={liveRecentHistory}
-          onExecuteLiveAction={handleExecuteLiveAction}
-          onCommitTurnToChat={handleCommitLiveTurn}
-          showNotification={showNotification}
-        />
+        <Suspense fallback={null}>
+          <SkywalkerLiveOverlay
+            isOpen={isLiveOpen}
+            onClose={() => setIsLiveOpen(false)}
+            liveData={compactLiveData}
+            recentHistory={liveRecentHistory}
+            onExecuteLiveAction={handleExecuteLiveAction}
+            onCommitTurnToChat={handleCommitLiveTurn}
+            showNotification={showNotification}
+          />
+        </Suspense>
       )}
     </div>
   );

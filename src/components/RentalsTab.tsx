@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Vehicle, Rental, Transaction, InterestedLead, RentalDiscount, RentalDiscountEvent } from '../types';
 import { getBrasiliaDateStr, toLocalDateStr } from '../utils/dateUtils';
 import { formatPhoneNumber } from '../utils/phoneUtils';
@@ -12,7 +12,8 @@ import {
   DollarSign, X, ShieldCheck, Heart, UserCheck, CalendarDays, 
   Trash2, ArrowLeft, History, TrendingUp, HelpCircle, PhoneCall,
   Edit3, Users, Info, Table, ChevronDown, ChevronUp, FileCheck,
-  Eye, EyeOff, Download, Milestone, Tag, PauseCircle, PlayCircle
+  Eye, EyeOff, Download, Milestone, Tag, PauseCircle, PlayCircle,
+  Search, Filter, ArrowUpDown
 } from 'lucide-react';
 import { exportContractCSV } from '../utils/exportUtils';
 
@@ -98,6 +99,80 @@ export default function RentalsTab({
   const [showStartRental, setShowStartRental] = useState(false);
   const [showEndRentalModal, setShowEndRentalModal] = useState<Rental | null>(null);
   const [selectedRentalId, setSelectedRentalId] = useState<string | null>(null);
+
+  // Contracts search, filter & sort states
+  const [rentalSearch, setRentalSearch] = useState('');
+  const [discountFilter, setDiscountFilter] = useState<'all' | 'with_discount' | 'no_discount'>('all');
+  const [weekdayFilter, setWeekdayFilter] = useState<string>('all');
+  const [rentalSort, setRentalSort] = useState<'start_desc' | 'end_asc' | 'rate_desc' | 'tenant_asc'>('start_desc');
+
+  const vehicleById = useMemo(() => {
+    const map = new Map<string, Vehicle>();
+    vehicles.forEach((v) => map.set(v.id, v));
+    return map;
+  }, [vehicles]);
+
+  const activeRentalsAll = useMemo(
+    () => rentals.filter((r) => r.status === 'active' && !r.isDeleted),
+    [rentals]
+  );
+
+  const completedRentalsAll = useMemo(
+    () => rentals.filter((r) => r.status === 'completed' && !r.isDeleted),
+    [rentals]
+  );
+
+  const applyRentalFiltersAndSort = (list: Rental[]) => {
+    const q = rentalSearch.trim().toLowerCase();
+    const filtered = list.filter((r) => {
+      const veh = vehicleById.get(r.vehicleId);
+      if (q) {
+        const hay = `${r.tenantName || ''} ${r.phone || ''} ${veh?.brandModel || ''} ${veh?.plate || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (weekdayFilter !== 'all') {
+        if (String(getEffectiveRentalPaymentWeekday(r)) !== weekdayFilter) return false;
+      }
+      if (discountFilter !== 'all') {
+        const ds = getRentalDiscountSummary(r);
+        if (discountFilter === 'with_discount' && !ds.hasDiscount) return false;
+        if (discountFilter === 'no_discount' && ds.hasDiscount) return false;
+      }
+      return true;
+    });
+
+    return [...filtered].sort((a, b) => {
+      if (rentalSort === 'tenant_asc') return (a.tenantName || '').localeCompare(b.tenantName || '', 'pt-BR');
+      if (rentalSort === 'rate_desc') return (b.weeklyRate || 0) - (a.weeklyRate || 0);
+      if (rentalSort === 'end_asc') return (a.endDate || '').localeCompare(b.endDate || '');
+      return (b.startDate || '').localeCompare(a.startDate || '');
+    });
+  };
+
+  const filteredActiveRentals = useMemo(
+    () => applyRentalFiltersAndSort(activeRentalsAll),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeRentalsAll, rentalSearch, discountFilter, weekdayFilter, rentalSort, vehicleById]
+  );
+
+  const filteredCompletedRentals = useMemo(
+    () => applyRentalFiltersAndSort(completedRentalsAll),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [completedRentalsAll, rentalSearch, discountFilter, weekdayFilter, rentalSort, vehicleById]
+  );
+
+  const rentalActiveFilterCount =
+    (rentalSearch.trim() ? 1 : 0) +
+    (discountFilter !== 'all' ? 1 : 0) +
+    (weekdayFilter !== 'all' ? 1 : 0) +
+    (rentalSort !== 'start_desc' ? 1 : 0);
+
+  const resetRentalFilters = () => {
+    setRentalSearch('');
+    setDiscountFilter('all');
+    setWeekdayFilter('all');
+    setRentalSort('start_desc');
+  };
 
   // Custom interactive delete modal states
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -1820,11 +1895,11 @@ export default function RentalsTab({
             >
               <CalendarDays className="h-4 w-4" />
               Contratos Semanais Ativos
-              {rentals.filter(r => r.status === 'active' && !r.isDeleted).length > 0 && (
+              {activeRentalsAll.length > 0 && (
                 <span className={`text-[9px] font-extrabold px-2 py-0.5 rounded-full ${
                   subTab === 'list' ? 'bg-white/20 text-white' : 'bg-brand-50 text-brand-700'
                 }`}>
-                  {rentals.filter(r => r.status === 'active' && !r.isDeleted).length}
+                  {activeRentalsAll.length}
                 </span>
               )}
             </button>
@@ -1839,14 +1914,80 @@ export default function RentalsTab({
             >
               <History className="h-4 w-4" />
               Contratos Encerrados
-              {rentals.filter(r => r.status === 'completed' && !r.isDeleted).length > 0 && (
+              {completedRentalsAll.length > 0 && (
                 <span className={`text-[9px] font-extrabold px-2 py-0.5 rounded-full ${
                   subTab === 'closed' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
                 }`}>
-                  {rentals.filter(r => r.status === 'completed' && !r.isDeleted).length}
+                  {completedRentalsAll.length}
                 </span>
               )}
             </button>
+          </div>
+
+          {/* Contracts Search, Filter & Sort Toolbar */}
+          <div className="bg-white rounded-xl border border-slate-200/80 p-3 shadow-xs grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
+            <div className="sm:col-span-4 relative">
+              <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+              <input
+                type="text"
+                value={rentalSearch}
+                onChange={(e) => setRentalSearch(e.target.value)}
+                placeholder="Buscar locatário, placa ou telefone..."
+                className="w-full pl-9 pr-3 py-1.5 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:bg-white focus:ring-1 focus:ring-brand-500"
+              />
+            </div>
+            <div className="sm:col-span-3 flex items-center gap-1.5">
+              <Filter className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+              <select
+                value={weekdayFilter}
+                onChange={(e) => setWeekdayFilter(e.target.value)}
+                className="w-full px-2.5 py-1.5 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:bg-white focus:ring-1 focus:ring-brand-500"
+              >
+                <option value="all">Qualquer Dia Pagto</option>
+                {WEEKDAY_OPTIONS.map((w) => (
+                  <option key={w.value} value={String(w.value)}>
+                    Toda {w.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <select
+                value={discountFilter}
+                onChange={(e) => setDiscountFilter(e.target.value as any)}
+                className="w-full px-2.5 py-1.5 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:bg-white focus:ring-1 focus:ring-brand-500"
+              >
+                <option value="all">Desconto: Todos</option>
+                <option value="with_discount">Com Desconto</option>
+                <option value="no_discount">Sem Desconto</option>
+              </select>
+            </div>
+            <div className="sm:col-span-2 flex items-center gap-1.5">
+              <ArrowUpDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+              <select
+                value={rentalSort}
+                onChange={(e) => setRentalSort(e.target.value as any)}
+                className="w-full px-2.5 py-1.5 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:bg-white focus:ring-1 focus:ring-brand-500"
+              >
+                <option value="start_desc">Mais Recentes</option>
+                <option value="end_asc">Vencimento Próximo</option>
+                <option value="rate_desc">Maior Valor Semanal</option>
+                <option value="tenant_asc">Nome (A-Z)</option>
+              </select>
+            </div>
+            {rentalActiveFilterCount > 0 && (
+              <div className="sm:col-span-1 flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={resetRentalFilters}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+                  title="Limpar filtros de contratos"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span className="sm:hidden">Limpar</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Conditional Content */}
@@ -1856,14 +1997,14 @@ export default function RentalsTab({
           <div className="flex items-center justify-between pb-1 border-b border-slate-50">
             <h3 className="font-display font-semibold text-slate-700 text-sm flex items-center gap-2">
               <CalendarDays className="h-4 w-4 text-indigo-500" />
-              Contratos Semanais Ativos ({rentals.filter(r => r.status === 'active' && !r.isDeleted).length})
+              Contratos Semanais Ativos ({filteredActiveRentals.length}{rentalActiveFilterCount > 0 ? ` de ${activeRentalsAll.length}` : ''})
             </h3>
             <span className="text-[10px] text-slate-400 uppercase tracking-wider font-bold">Clique no contrato para visualizar desdobramento individual</span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {rentals.filter(r => r.status === 'active' && !r.isDeleted).map((r) => {
-              const vehicle = vehicles.find(v => v.id === r.vehicleId);
+            {filteredActiveRentals.map((r) => {
+              const vehicle = vehicleById.get(r.vehicleId);
               // Calculate days remaining
               const today = new Date();
               const endDateObj = new Date(r.endDate + 'T00:00:00');
@@ -1972,16 +2113,29 @@ export default function RentalsTab({
               );
             })}
 
-            {rentals.filter(r => r.status === 'active' && !r.isDeleted).length === 0 && (
+            {filteredActiveRentals.length === 0 && (
               <div className="col-span-full py-12 flex flex-col items-center justify-center bg-white rounded-xl border border-dashed border-slate-200">
                 <Key className="h-10 w-10 text-slate-300 stroke-[1.5] mb-2" />
-                <p className="text-slate-500 text-xs font-semibold text-center select-none font-sans">Nenhum contrato ativo neste momento.</p>
-                <button
-                  onClick={() => setShowStartRental(true)}
-                  className="mt-2 text-xs text-indigo-500 font-semibold hover:underline cursor-pointer"
-                >
-                  Criar o primeiro contrato
-                </button>
+                <p className="text-slate-500 text-xs font-semibold text-center select-none font-sans">
+                  {activeRentalsAll.length === 0
+                    ? 'Nenhum contrato ativo neste momento.'
+                    : 'Nenhum contrato ativo corresponde aos filtros aplicados.'}
+                </p>
+                {activeRentalsAll.length === 0 ? (
+                  <button
+                    onClick={() => setShowStartRental(true)}
+                    className="mt-2 text-xs text-indigo-500 font-semibold hover:underline cursor-pointer"
+                  >
+                    Criar o primeiro contrato
+                  </button>
+                ) : (
+                  <button
+                    onClick={resetRentalFilters}
+                    className="mt-2 text-xs text-brand-500 font-semibold hover:underline cursor-pointer"
+                  >
+                    Limpar filtros
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1994,14 +2148,14 @@ export default function RentalsTab({
           <div className="flex items-center justify-between pb-1 border-b border-slate-50">
             <h3 className="font-display font-semibold text-slate-700 text-sm flex items-center gap-2">
               <History className="h-4 w-4 text-slate-500" />
-              Contratos Concluídos & Encerrados ({rentals.filter(r => r.status === 'completed' && !r.isDeleted).length})
+              Contratos Concluídos & Encerrados ({filteredCompletedRentals.length}{rentalActiveFilterCount > 0 ? ` de ${completedRentalsAll.length}` : ''})
             </h3>
             <span className="text-[10px] text-slate-400 uppercase tracking-wider font-bold">Clique no contrato para visualizar a prestação de contas consolidada</span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {rentals.filter(r => r.status === 'completed' && !r.isDeleted).map((r) => {
-              const vehicle = vehicles.find(v => v.id === r.vehicleId);
+            {filteredCompletedRentals.map((r) => {
+              const vehicle = vehicleById.get(r.vehicleId);
               const { rentReceived, vehicleExpenses } = getRentalData(r);
 
               return (
@@ -2069,10 +2223,22 @@ export default function RentalsTab({
               );
             })}
 
-            {rentals.filter(r => r.status === 'completed' && !r.isDeleted).length === 0 && (
+            {filteredCompletedRentals.length === 0 && (
               <div className="col-span-full py-12 flex flex-col items-center justify-center bg-white rounded-xl border border-dashed border-slate-200">
                 <History className="h-10 w-10 text-slate-300 stroke-[1.5] mb-2" />
-                <p className="text-slate-500 text-xs font-semibold text-center select-none font-sans">Nenhum contrato concluído ou encerrado.</p>
+                <p className="text-slate-500 text-xs font-semibold text-center select-none font-sans">
+                  {completedRentalsAll.length === 0
+                    ? 'Nenhum contrato concluído ou encerrado.'
+                    : 'Nenhum contrato encerrado corresponde aos filtros aplicados.'}
+                </p>
+                {completedRentalsAll.length > 0 && (
+                  <button
+                    onClick={resetRentalFilters}
+                    className="mt-2 text-xs text-brand-500 font-semibold hover:underline cursor-pointer"
+                  >
+                    Limpar filtros
+                  </button>
+                )}
               </div>
             )}
           </div>

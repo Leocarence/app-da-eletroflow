@@ -526,13 +526,13 @@ export function UsersTab({ users, currentUser, onAddUser, onDeleteUser, onChange
           <h2 className="font-display text-lg font-bold text-slate-800">Controle de Usuários</h2>
           <p className="text-xs text-slate-400">Gerenciamento administrativo de credenciais de acesso de funcionários e administradores.</p>
         </div>
-        {currentUser?.email === 'leojoex@hotmail.com' && (
+        {currentUser?.role === 'admin' && (
           <button
             onClick={() => setShowDevLogs(true)}
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-sans text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-2 shadow-sm"
           >
-            <Terminal className="h-4 w-4 text-indigo-250 animate-pulse" />
-            <span>Informações de desenvolvimento</span>
+            <Terminal className="h-4 w-4 text-indigo-200" />
+            <span>Logs de Acesso</span>
           </button>
         )}
       </div>

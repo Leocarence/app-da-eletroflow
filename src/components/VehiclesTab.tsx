@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Vehicle, Rental, Transaction } from '../types';
 import { getBrasiliaDateStr } from '../utils/dateUtils';
 import { formatPhoneNumber } from '../utils/phoneUtils';
@@ -6,7 +6,7 @@ import {
   Plus, Car, User, Key, CheckCircle, AlertTriangle, Play, Calendar, 
   DollarSign, X, Check, Trash2, Milestone, ArrowLeft, TrendingUp, 
   Wrench, ShieldCheck, History, NotebookTabs, ArrowUpRight, ArrowDownRight,
-  Edit3, Download
+  Edit3, Download, Search, Filter, ArrowUpDown
 } from 'lucide-react';
 import { exportVehicleCSV } from '../utils/exportUtils';
 import { isMaintenanceTransaction, isOccasionalAcquisitionTransaction } from '../utils/transactions';
@@ -33,11 +33,6 @@ interface VehiclesTabProps {
  * Evaluates all days from acquisitionDate up to today.
  */
 function calculateVacancyForVehicle(vehicle: Vehicle, rentalsList: Rental[]) {
-  console.log('--- DIAGNÓSTICO DE DADOS ---');
-  console.log('1. DATA DE HOJE RETORNADA:', getBrasiliaDateStr());
-  console.log('2. VEÍCULO AVALIADO:', vehicle.brandModel || vehicle.plate, '| STATUS:', vehicle.status);
-  console.log('3. CONTRATOS RECEBIDOS:', rentalsList.filter(r => r.vehicleId === vehicle.id));
-
   // 1. Filtrar apenas aluguéis válidos.
   // Removemos 'cancelled' / 'cancelado' ou deletados para evitar ocupação fantasma.
   const vRentals = rentalsList.filter(r => 
@@ -222,6 +217,136 @@ export default function VehiclesTab({
   const [quickKmInput, setQuickKmInput] = useState<string>('');
   const [quickKmDate, setQuickKmDate] = useState<string>(getBrasiliaDateStr());
   const [considerVehicleFinancing, setConsiderVehicleFinancing] = useState<boolean>(true);
+
+  // Fleet search, status filter & sorting states
+  const [fleetSearch, setFleetSearch] = useState<string>('');
+  const [fleetStatusFilter, setFleetStatusFilter] = useState<'all' | 'available' | 'rented' | 'maintenance'>('all');
+  const [fleetSortBy, setFleetSortBy] = useState<'default' | 'mileage_desc' | 'mileage_asc' | 'revenue_desc' | 'profit_desc'>('default');
+
+  const activeVehiclesList = useMemo(
+    () => vehicles.filter((v) => !v.isDeleted),
+    [vehicles]
+  );
+
+  const activeRentByVehicleId = useMemo(() => {
+    const map = new Map<string, Rental>();
+    rentals.forEach((r) => {
+      if (!r.isDeleted && r.status === 'active') {
+        map.set(r.vehicleId, r);
+      }
+    });
+    return map;
+  }, [rentals]);
+
+  const vacancyByVehicleId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof calculateVacancyForVehicle>>();
+    activeVehiclesList.forEach((v) => {
+      map.set(v.id, calculateVacancyForVehicle(v, rentals));
+    });
+    return map;
+  }, [activeVehiclesList, rentals]);
+
+  const fleetVacancySummary = useMemo(() => {
+    let fleetTotalVacantDays = 0;
+    let fleetTotalCountableDays = 0;
+    let fleetVehiclesWithDate = 0;
+    let fleetVehiclesInGrace = 0;
+
+    activeVehiclesList.forEach((v) => {
+      const calc = vacancyByVehicleId.get(v.id);
+      if (!calc) return;
+      if (calc.isGracePeriod) {
+        fleetVehiclesInGrace++;
+      } else if (calc.totalCountableDays > 0) {
+        fleetTotalVacantDays += calc.vacantDays;
+        fleetTotalCountableDays += calc.totalCountableDays;
+        fleetVehiclesWithDate++;
+      }
+    });
+
+    const fleetVacancyPercentage =
+      fleetTotalCountableDays > 0 ? (fleetTotalVacantDays / fleetTotalCountableDays) * 100 : 0;
+
+    return {
+      fleetTotalVacantDays,
+      fleetTotalCountableDays,
+      fleetVehiclesWithDate,
+      fleetVehiclesInGrace,
+      fleetVacancyPercentage,
+    };
+  }, [activeVehiclesList, vacancyByVehicleId]);
+
+  const occupancyCounts = useMemo(() => {
+    let available = 0;
+    let rented = 0;
+    let maintenance = 0;
+    activeVehiclesList.forEach((v) => {
+      const hasRent = activeRentByVehicleId.has(v.id);
+      if (v.status === 'maintenance') maintenance++;
+      else if (hasRent) rented++;
+      else available++;
+    });
+    const activeRentCount = activeVehiclesList.filter((v) => activeRentByVehicleId.has(v.id)).length;
+    return {
+      total: activeVehiclesList.length,
+      available,
+      rented,
+      maintenance,
+      activeRentCount,
+      allocationPct: activeVehiclesList.length > 0 ? (activeRentCount / activeVehiclesList.length) * 100 : 0,
+    };
+  }, [activeVehiclesList, activeRentByVehicleId]);
+
+  const vehicleRevenueProfitMap = useMemo(() => {
+    const todayStr = getBrasiliaDateStr();
+    const map = new Map<string, { revenue: number; profit: number }>();
+    transactions.forEach((t) => {
+      if (!t.vehicleId || t.date > todayStr) return;
+      const entry = map.get(t.vehicleId) || { revenue: 0, profit: 0 };
+      if (t.type === 'receita') {
+        entry.revenue += t.value;
+        entry.profit += t.value;
+      } else if (t.type === 'despesa' && !isOccasionalAcquisitionTransaction(t)) {
+        entry.profit -= t.value;
+      }
+      map.set(t.vehicleId, entry);
+    });
+    return map;
+  }, [transactions]);
+
+  const filteredSortedVehicles = useMemo(() => {
+    const q = fleetSearch.trim().toLowerCase();
+    const list = activeVehiclesList.filter((v) => {
+      const activeRent = activeRentByVehicleId.get(v.id);
+      const effectiveStatus: Vehicle['status'] =
+        v.status === 'maintenance' ? 'maintenance' : activeRent ? 'rented' : 'available';
+
+      if (fleetStatusFilter !== 'all' && effectiveStatus !== fleetStatusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        (v.brandModel || '').toLowerCase().includes(q) ||
+        (v.plate || '').toLowerCase().includes(q) ||
+        (activeRent?.tenantName || '').toLowerCase().includes(q)
+      );
+    });
+
+    if (fleetSortBy === 'default') return list;
+    return [...list].sort((a, b) => {
+      if (fleetSortBy === 'mileage_desc') return (b.mileage || 0) - (a.mileage || 0);
+      if (fleetSortBy === 'mileage_asc') return (a.mileage || 0) - (b.mileage || 0);
+      const fa = vehicleRevenueProfitMap.get(a.id) || { revenue: 0, profit: 0 };
+      const fb = vehicleRevenueProfitMap.get(b.id) || { revenue: 0, profit: 0 };
+      if (fleetSortBy === 'revenue_desc') return fb.revenue - fa.revenue;
+      return fb.profit - fa.profit;
+    });
+  }, [activeVehiclesList, activeRentByVehicleId, fleetSearch, fleetStatusFilter, fleetSortBy, vehicleRevenueProfitMap]);
+
+  const fleetActiveFilterCount =
+    (fleetSearch.trim() ? 1 : 0) +
+    (fleetStatusFilter !== 'all' ? 1 : 0) +
+    (fleetSortBy !== 'default' ? 1 : 0);
 
   const openEditVehicleModal = (v: Vehicle) => {
     setEditVehId(v.id);
@@ -2632,78 +2757,45 @@ export default function VehiclesTab({
               Métricas calculadas a partir da entrega do veículo até hoje, desconsiderando a carência dos primeiros 15 dias.
             </p>
 
-            {/* Consolidated Fleet Vacancy Rate Summary Box */}
-            {(() => {
-              const activeVehicles = vehicles.filter(v => !v.isDeleted);
-              let fleetTotalVacantDays = 0;
-              let fleetTotalCountableDays = 0;
-              let fleetVehiclesWithDate = 0;
-              let fleetVehiclesInGrace = 0;
-
-              activeVehicles.forEach(v => {
-                const calc = calculateVacancyForVehicle(v, rentals);
-                if (calc.isGracePeriod) {
-                  fleetVehiclesInGrace++;
-                } else if (calc.totalCountableDays > 0) {
-                  fleetTotalVacantDays += calc.vacantDays;
-                  fleetTotalCountableDays += calc.totalCountableDays;
-                  fleetVehiclesWithDate++;
-                }
-              });
-
-              const fleetVacancyPercentage = fleetTotalCountableDays > 0 
-                ? (fleetTotalVacantDays / fleetTotalCountableDays) * 100 
-                : 0;
-
-              return (
-                <div className="bg-slate-50 border-2 border-brand-100/60 rounded-xl p-4 mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
-                  <div>
-                    <span className="text-[10px] text-slate-500 font-bold uppercase tracking-wider block mb-1">Taxa Consolidada da Frota</span>
-                    <div className="flex items-baseline gap-2">
-                      <span className={`text-3xl sm:text-4xl font-extrabold font-display tracking-tight leading-none ${
-                        fleetVehiclesWithDate === 0 
-                          ? 'text-slate-400' 
-                          : fleetVacancyPercentage > 30 
-                            ? 'text-rose-600' 
-                            : fleetVacancyPercentage > 10 
-                              ? 'text-amber-600' 
-                              : 'text-emerald-600'
-                      }`}>
-                        {fleetVehiclesWithDate === 0 ? '—' : `${fleetVacancyPercentage.toFixed(1)}%`}
-                      </span>
-                      {fleetVehiclesWithDate > 0 && (
-                        <span className="text-xs text-slate-600 font-bold font-sans">
-                          ({fleetTotalVacantDays} de {fleetTotalCountableDays} dias desocupados)
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="text-left sm:text-right text-[11px] text-slate-600 font-medium border-t sm:border-t-0 sm:border-l border-slate-200 pt-3 sm:pt-0 sm:pl-4 shrink-0 flex flex-row sm:flex-col gap-x-3 gap-y-1">
-                    <div>Avaliados: <strong className="text-slate-900 font-bold font-mono">{fleetVehiclesWithDate}</strong></div>
-                    {fleetVehiclesInGrace > 0 && (
-                      <div className="text-indigo-600">Carência: <strong className="font-bold font-mono">{fleetVehiclesInGrace}</strong></div>
-                    )}
-                    <div>Sem data: <strong className="text-slate-900 font-bold font-mono">{activeVehicles.length - fleetVehiclesWithDate - fleetVehiclesInGrace}</strong></div>
-                  </div>
+            {/* Consolidated Fleet Vacancy Rate Summary Box (Memoized) */}
+            <div className="bg-slate-50 border-2 border-brand-100/60 rounded-xl p-4 mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
+              <div>
+                <span className="text-[10px] text-slate-500 font-bold uppercase tracking-wider block mb-1">Taxa Consolidada da Frota</span>
+                <div className="flex items-baseline gap-2">
+                  <span className={`text-3xl sm:text-4xl font-extrabold font-display tracking-tight leading-none tabular-nums ${
+                    fleetVacancySummary.fleetVehiclesWithDate === 0
+                      ? 'text-slate-400'
+                      : fleetVacancySummary.fleetVacancyPercentage > 30
+                        ? 'text-rose-600'
+                        : fleetVacancySummary.fleetVacancyPercentage > 10
+                          ? 'text-amber-600'
+                          : 'text-emerald-600'
+                  }`}>
+                    {fleetVacancySummary.fleetVehiclesWithDate === 0 ? '—' : `${fleetVacancySummary.fleetVacancyPercentage.toFixed(1)}%`}
+                  </span>
+                  {fleetVacancySummary.fleetVehiclesWithDate > 0 && (
+                    <span className="text-xs text-slate-600 font-bold font-sans">
+                      ({fleetVacancySummary.fleetTotalVacantDays} de {fleetVacancySummary.fleetTotalCountableDays} dias desocupados)
+                    </span>
+                  )}
                 </div>
-              );
-            })()}
+              </div>
+              <div className="text-left sm:text-right text-[11px] text-slate-600 font-medium border-t sm:border-t-0 sm:border-l border-slate-200 pt-3 sm:pt-0 sm:pl-4 shrink-0 flex flex-row sm:flex-col gap-x-3 gap-y-1">
+                <div>Avaliados: <strong className="text-slate-900 font-bold font-mono">{fleetVacancySummary.fleetVehiclesWithDate}</strong></div>
+                {fleetVacancySummary.fleetVehiclesInGrace > 0 && (
+                  <div className="text-indigo-600">Carência: <strong className="font-bold font-mono">{fleetVacancySummary.fleetVehiclesInGrace}</strong></div>
+                )}
+                <div>Sem data: <strong className="text-slate-900 font-bold font-mono">{activeVehiclesList.length - fleetVacancySummary.fleetVehiclesWithDate - fleetVacancySummary.fleetVehiclesInGrace}</strong></div>
+              </div>
+            </div>
 
             {/* List of vehicles and vacancy rates */}
             <div className="space-y-3 max-h-[260px] overflow-y-auto pr-1 scrollbar-thin">
-              {vehicles.filter(v => !v.isDeleted).length === 0 ? (
+              {activeVehiclesList.length === 0 ? (
                 <p className="text-xs text-slate-400 italic text-center py-6">Nenhum veículo cadastrado para avaliar.</p>
               ) : (
-                vehicles.filter(v => !v.isDeleted).map(v => {
-                  const calc = calculateVacancyForVehicle(v, rentals);
-                  
-                  // Formatar a data de aquisição para o padrão BR
-                  const formatDateBR = (dateStr?: string) => {
-                    if (!dateStr) return '—';
-                    const parts = dateStr.split('-');
-                    if (parts.length !== 3) return dateStr;
-                    return `${parts[2]}/${parts[1]}/${parts[0]}`;
-                  };
+                activeVehiclesList.map(v => {
+                  const calc = vacancyByVehicleId.get(v.id)!;
 
                   return (
                     <div key={v.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 hover:bg-white border border-slate-100 hover:border-slate-200 hover:shadow-sm transition-all duration-200">
@@ -2721,7 +2813,7 @@ export default function VehiclesTab({
                         {calc.percentage === null ? (
                           <span className="text-xs font-bold text-slate-400 bg-slate-200/50 px-2.5 py-1 rounded-lg">Sem data de entrega</span>
                         ) : calc.isGracePeriod ? (
-                          <span className="text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-100 px-2.5 py-1 rounded-lg inline-flex items-center gap-1.5 animate-pulse">
+                          <span className="text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-100 px-2.5 py-1 rounded-lg inline-flex items-center gap-1.5">
                             <span className="w-2 h-2 rounded-full bg-indigo-500"></span>
                             Carência (mais {calc.graceDaysRemaining} dias)
                           </span>
@@ -2731,7 +2823,7 @@ export default function VehiclesTab({
                               Desocupação ({calc.periodLabel}):
                             </div>
                             <div className="flex items-center gap-1.5">
-                              <span className={`font-mono text-sm font-extrabold ${calc.percentage > 30 ? 'text-rose-600' : calc.percentage > 10 ? 'text-amber-600' : 'text-emerald-600'}`}>
+                              <span className={`font-mono text-sm font-extrabold tabular-nums ${calc.percentage > 30 ? 'text-rose-600' : calc.percentage > 10 ? 'text-amber-600' : 'text-emerald-600'}`}>
                                 {calc.percentage.toFixed(1)}%
                               </span>
                               <span className="text-[11px] text-slate-600 font-sans font-semibold">
@@ -2761,17 +2853,15 @@ export default function VehiclesTab({
             <div className="my-5">
               <div className="flex justify-between items-end mb-2 text-xs text-slate-500 font-semibold">
                 <span>Relação de Alocação</span>
-                <span>
-                  {vehicles.filter(v => !v.isDeleted && rentals.some(r => r.vehicleId === v.id && !r.isDeleted && r.status === 'active')).length} de {vehicles.filter(v => !v.isDeleted).length} carros
+                <span className="font-mono tabular-nums">
+                  {occupancyCounts.activeRentCount} de {occupancyCounts.total} carros
                 </span>
               </div>
 
               <div className="h-3 w-full bg-slate-100 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-brand-500 rounded-full transition-all duration-500"
-                  style={{
-                    width: `${vehicles.filter(v => !v.isDeleted).length > 0 ? (vehicles.filter(v => !v.isDeleted && rentals.some(r => r.vehicleId === v.id && !r.isDeleted && r.status === 'active')).length / vehicles.filter(v => !v.isDeleted).length) * 100 : 0}%`
-                  }}
+                  style={{ width: `${occupancyCounts.allocationPct}%` }}
                 />
               </div>
             </div>
@@ -2783,7 +2873,7 @@ export default function VehiclesTab({
                   <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span> Disponíveis
                 </span>
                 <span className="text-slate-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-100 font-mono">
-                  {vehicles.filter(v => !v.isDeleted && v.status !== 'maintenance' && !rentals.some(r => r.vehicleId === v.id && !r.isDeleted && r.status === 'active')).length}
+                  {occupancyCounts.available}
                 </span>
               </div>
               <div className="flex items-center justify-between text-xs font-semibold py-1.5 border-b border-dashed border-slate-100">
@@ -2791,7 +2881,7 @@ export default function VehiclesTab({
                   <span className="w-2.5 h-2.5 rounded-full bg-indigo-500"></span> Em Contratos Ativos
                 </span>
                 <span className="text-slate-800 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100 font-mono">
-                  {vehicles.filter(v => !v.isDeleted && rentals.some(r => r.vehicleId === v.id && !r.isDeleted && r.status === 'active')).length}
+                  {occupancyCounts.activeRentCount}
                 </span>
               </div>
               <div className="flex items-center justify-between text-xs font-semibold py-1.5">
@@ -2799,7 +2889,7 @@ export default function VehiclesTab({
                   <span className="w-2.5 h-2.5 rounded-full bg-amber-500"></span> Na Oficina (Manutenção)
                 </span>
                 <span className="text-slate-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-100 font-mono">
-                  {vehicles.filter(v => !v.isDeleted && v.status === 'maintenance').length}
+                  {occupancyCounts.maintenance}
                 </span>
               </div>
             </div>
@@ -2810,17 +2900,82 @@ export default function VehiclesTab({
 
       {/* Vehicles Inventory Section */}
       <div className="bg-white rounded-2xl border border-slate-100 p-5 shadow-premium space-y-4">
-        <div className="flex items-center justify-between pb-1Raw pb-1 border-b border-slate-50">
-          <h3 className="font-display font-semibold text-slate-700 text-sm flex items-center gap-2">
-            <Milestone className="h-4 w-4 text-slate-500" />
-            Veículos Registrados ({vehicles.filter(v => !v.isDeleted).length})
-          </h3>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-100">
+          <div className="flex items-center gap-2">
+            <h3 className="font-display font-semibold text-slate-700 text-sm flex items-center gap-2">
+              <Milestone className="h-4 w-4 text-slate-500" />
+              Veículos Registrados ({filteredSortedVehicles.length}{fleetActiveFilterCount > 0 ? ` de ${activeVehiclesList.length}` : ''})
+            </h3>
+            {fleetActiveFilterCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-brand-50 text-brand-700 border border-brand-200 font-mono">
+                {fleetActiveFilterCount} {fleetActiveFilterCount === 1 ? 'filtro' : 'filtros'}
+              </span>
+            )}
+          </div>
           <span className="text-[10px] text-slate-400 uppercase tracking-wider font-bold">Clique no carro para detalhes da individualização</span>
         </div>
 
+        {/* Fleet Search, Status Filter & Sort Toolbar */}
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 bg-slate-50/70 border border-slate-200/70 rounded-xl p-3">
+          <div className="sm:col-span-5 relative">
+            <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+            <input
+              type="text"
+              value={fleetSearch}
+              onChange={(e) => setFleetSearch(e.target.value)}
+              placeholder="Buscar por modelo, placa ou motorista..."
+              className="w-full pl-9 pr-3 py-1.5 text-xs font-semibold bg-white border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-brand-500"
+            />
+          </div>
+          <div className="sm:col-span-3 flex items-center gap-1.5">
+            <Filter className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+            <select
+              value={fleetStatusFilter}
+              onChange={(e) => setFleetStatusFilter(e.target.value as any)}
+              className="w-full px-2.5 py-1.5 text-xs font-semibold bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-1 focus:ring-brand-500"
+            >
+              <option value="all">Todos os Status</option>
+              <option value="available">Disponíveis ({occupancyCounts.available})</option>
+              <option value="rented">Alugados ({occupancyCounts.rented})</option>
+              <option value="maintenance">Na Oficina ({occupancyCounts.maintenance})</option>
+            </select>
+          </div>
+          <div className="sm:col-span-3 flex items-center gap-1.5">
+            <ArrowUpDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+            <select
+              value={fleetSortBy}
+              onChange={(e) => setFleetSortBy(e.target.value as any)}
+              className="w-full px-2.5 py-1.5 text-xs font-semibold bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-1 focus:ring-brand-500"
+            >
+              <option value="default">Ordem Padrão</option>
+              <option value="revenue_desc">Maior Faturamento</option>
+              <option value="profit_desc">Maior Lucro Líquido</option>
+              <option value="mileage_desc">Maior Quilometragem</option>
+              <option value="mileage_asc">Menor Quilometragem</option>
+            </select>
+          </div>
+          {fleetActiveFilterCount > 0 && (
+            <div className="sm:col-span-1 flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setFleetSearch('');
+                  setFleetStatusFilter('all');
+                  setFleetSortBy('default');
+                }}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+                title="Limpar filtros da frota"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span className="sm:hidden">Limpar</span>
+              </button>
+            </div>
+          )}
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-          {vehicles.filter(v => !v.isDeleted).map((v) => {
-            const activeRent = rentals.find(r => r.vehicleId === v.id && !r.isDeleted && r.status === 'active');
+          {filteredSortedVehicles.map((v) => {
+            const activeRent = activeRentByVehicleId.get(v.id);
             const effectiveStatus: Vehicle['status'] = v.status === 'maintenance'
               ? 'maintenance'
               : (activeRent ? 'rented' : 'available');
@@ -2835,7 +2990,7 @@ export default function VehiclesTab({
               iconColor = 'text-emerald-500 bg-emerald-50';
               statusBadge = (
                 <span className="text-[10px] font-medium bg-emerald-50/75 border border-emerald-200 text-emerald-800 px-2 py-0.5 rounded-lg flex items-center gap-1">
-                  <span className="h-1 w-1 rounded-full bg-emerald-500 animate-pulse"></span> Disponível
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500"></span> Disponível
                 </span>
               );
             } else if (effectiveStatus === 'rented') {
@@ -2843,7 +2998,7 @@ export default function VehiclesTab({
               iconColor = 'text-blue-600 bg-blue-50';
               statusBadge = (
                 <span className="text-[10px] font-medium bg-blue-50/75 border border-blue-200 text-blue-800 px-2 py-0.5 rounded-lg flex items-center gap-1">
-                  <span className="h-1 w-1 rounded-full bg-blue-600"></span> Alugado
+                  <span className="h-1.5 w-1.5 rounded-full bg-blue-600"></span> Alugado
                 </span>
               );
             } else {
@@ -2851,7 +3006,7 @@ export default function VehiclesTab({
               iconColor = 'text-amber-500 bg-amber-50';
               statusBadge = (
                 <span className="text-[10px] font-medium bg-amber-50/75 border border-amber-200 text-amber-800 px-2 py-0.5 rounded-lg flex items-center gap-1">
-                  <span className="h-1 w-1 rounded-full bg-amber-500"></span> {activeRent ? 'Oficina (Alugado)' : 'Oficina'}
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500"></span> {activeRent ? 'Oficina (Alugado)' : 'Oficina'}
                 </span>
               );
             }
@@ -2909,7 +3064,7 @@ export default function VehiclesTab({
                   <div className="flex items-center justify-between gap-2">
                     {activeRent ? (
                       <div className="text-slate-500 truncate flex items-center gap-1.5 font-medium text-[11px]">
-                        <User className="h-3.5 w-3.5 text-blue-500 animate-pulse" />
+                        <User className="h-3.5 w-3.5 text-blue-500" />
                         <span className="truncate text-slate-500">Cliente: <strong className="text-slate-750 font-semibold">{activeRent.tenantName}</strong></span>
                       </div>
                     ) : (
@@ -2941,16 +3096,33 @@ export default function VehiclesTab({
             );
           })}
 
-          {vehicles.filter(v => !v.isDeleted).length === 0 && (
+          {filteredSortedVehicles.length === 0 && (
             <div className="col-span-full py-12 flex flex-col items-center justify-center bg-white rounded-xl border border-dashed border-slate-200">
               <Car className="h-10 w-10 text-slate-300 stroke-[1.5] mb-2" />
-              <p className="text-slate-500 text-xs font-semibold">Nenhum veículo cadastrado na frota.</p>
-              <button
-                onClick={() => setShowAddVehicle(true)}
-                className="mt-2 text-xs text-brand-500 font-semibold hover:underline"
-              >
-                Adicionar o primeiro carro
-              </button>
+              <p className="text-slate-500 text-xs font-semibold">
+                {activeVehiclesList.length === 0
+                  ? 'Nenhum veículo cadastrado na frota.'
+                  : 'Nenhum veículo encontrado com os filtros aplicados.'}
+              </p>
+              {activeVehiclesList.length === 0 ? (
+                <button
+                  onClick={() => setShowAddVehicle(true)}
+                  className="mt-2 text-xs text-brand-500 font-semibold hover:underline"
+                >
+                  Adicionar o primeiro carro
+                </button>
+              ) : (
+                <button
+                  onClick={() => {
+                    setFleetSearch('');
+                    setFleetStatusFilter('all');
+                    setFleetSortBy('default');
+                  }}
+                  className="mt-2 text-xs text-brand-500 font-semibold hover:underline cursor-pointer"
+                >
+                  Limpar filtros
+                </button>
+              )}
             </div>
           )}
         </div>

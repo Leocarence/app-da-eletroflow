@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { Transaction, Vehicle, FutureExpense, FutureExpenseInstallment, Rental } from '../types';
 import { getBrasiliaDateStr } from '../utils/dateUtils';
 import { isFinancingTransaction, isMaintenanceTransaction } from '../utils/transactions';
-import { Plus, Search, Calendar, Landmark, ArrowUpCircle, ArrowDownCircle, ChevronDown, Check, X, Filter, Trash2, Edit3, DollarSign, Download, Upload, Pencil, ChevronUp, AlertCircle, Wrench, Shield, CreditCard, HelpCircle, FileText, CalendarDays } from 'lucide-react';
+import { Plus, Search, Calendar, Landmark, ArrowUpCircle, ArrowDownCircle, ChevronDown, Check, X, Filter, Trash2, Edit3, DollarSign, Download, Upload, Pencil, ChevronUp, AlertCircle, Wrench, Shield, CreditCard, HelpCircle, FileText, CalendarDays, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
+import { PeriodRangeBar } from './PeriodRangeBar';
 
 interface TransactionsTabProps {
   transactions: Transaction[];
@@ -75,13 +76,26 @@ export default function TransactionsTab({
   const [isLedgerHidden, setIsLedgerHidden] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
 
-  // Filter States
+  // Filter & Sort States
   const [search, setSearch] = useState('');
   const [filterType, setFilterType] = useState<string>('all');
   const [filterVehicle, setFilterVehicle] = useState<string>('all');
   const [filterCategory, setFilterCategory] = useState<string>('all');
+  const [filterStatus, setFilterStatus] = useState<'all' | 'realized' | 'pending'>('all');
   const [filterStartDate, setFilterStartDate] = useState<string>('');
   const [filterEndDate, setFilterEndDate] = useState<string>('');
+  const [sortField, setSortField] = useState<'date' | 'category' | 'value'>('date');
+  const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
+
+  const toggleSort = (field: 'date' | 'category' | 'value') => {
+    if (sortField === field) {
+      setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortField(field);
+      setSortDir(field === 'category' ? 'asc' : 'desc');
+    }
+    setCurrentPage(1);
+  };
 
   // Input States for New Transaction
   const [type, setType] = useState<Transaction['type']>('receita');
@@ -275,13 +289,18 @@ export default function TransactionsTab({
     return Array.from(list);
   }, [transactions]);
 
-  // Filtered entries
+  // Filtered & Sorted entries
   const filteredTransactions = React.useMemo(() => {
+    const todayStr = getBrasiliaDateStr();
+    const searchLower = search.trim().toLowerCase();
+
     return transactions
       .filter((t) => {
-        const matchesSearch = t.description.toLowerCase().includes(search.toLowerCase()) || 
-                              t.category.toLowerCase().includes(search.toLowerCase());
-        
+        const matchesSearch =
+          !searchLower ||
+          t.description.toLowerCase().includes(searchLower) ||
+          t.category.toLowerCase().includes(searchLower);
+
         let matchesType = false;
         if (filterType === 'all') {
           matchesType = true;
@@ -293,15 +312,48 @@ export default function TransactionsTab({
           matchesType = t.type === filterType;
         }
 
+        const isPendingOrFuture = t.date > todayStr || t.status === 'pending';
+        const matchesStatus =
+          filterStatus === 'all' ||
+          (filterStatus === 'pending' ? isPendingOrFuture : !isPendingOrFuture);
+
         const matchesVehicle = filterVehicle === 'all' || t.vehicleId === filterVehicle;
         const matchesCategory = filterCategory === 'all' || t.category === filterCategory;
         const matchesStartDate = !filterStartDate || t.date >= filterStartDate;
         const matchesEndDate = !filterEndDate || t.date <= filterEndDate;
 
-        return matchesSearch && matchesType && matchesVehicle && matchesCategory && matchesStartDate && matchesEndDate;
+        return (
+          matchesSearch &&
+          matchesType &&
+          matchesStatus &&
+          matchesVehicle &&
+          matchesCategory &&
+          matchesStartDate &&
+          matchesEndDate
+        );
       })
-      .sort((a, b) => b.date.localeCompare(a.date)); // descending dates
-  }, [transactions, search, filterType, filterVehicle, filterCategory, filterStartDate, filterEndDate]);
+      .sort((a, b) => {
+        const mult = sortDir === 'asc' ? 1 : -1;
+        if (sortField === 'value') {
+          return (a.value - b.value) * mult;
+        }
+        if (sortField === 'category') {
+          return a.category.localeCompare(b.category, 'pt-BR') * mult;
+        }
+        return a.date.localeCompare(b.date) * mult;
+      });
+  }, [transactions, search, filterType, filterStatus, filterVehicle, filterCategory, filterStartDate, filterEndDate, sortField, sortDir]);
+
+  const activeFilterCount = React.useMemo(() => {
+    let count = 0;
+    if (search.trim()) count++;
+    if (filterType !== 'all') count++;
+    if (filterStatus !== 'all') count++;
+    if (filterVehicle !== 'all') count++;
+    if (filterCategory !== 'all') count++;
+    if (filterStartDate || filterEndDate) count++;
+    return count;
+  }, [search, filterType, filterStatus, filterVehicle, filterCategory, filterStartDate, filterEndDate]);
 
   // Future only transactions for the "box chamada despesas futuras"
   const futureTransactions = React.useMemo(() => {
@@ -315,10 +367,13 @@ export default function TransactionsTab({
   const handleClearFilters = () => {
     setSearch('');
     setFilterType('all');
+    setFilterStatus('all');
     setFilterVehicle('all');
     setFilterCategory('all');
     setFilterStartDate('');
     setFilterEndDate('');
+    setSortField('date');
+    setSortDir('desc');
     setCurrentPage(1);
   };
 
@@ -464,9 +519,9 @@ export default function TransactionsTab({
                 setIsFutureExpense(false);
                 setShowAddModal(true);
               }}
-              className="flex-1 sm:flex-initial flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 hover:scale-[1.03] text-white px-5 py-2.5 rounded-xl text-xs font-bold font-sans transition-all shadow-lg shadow-emerald-600/20 active:scale-95 cursor-pointer"
+              className="flex-1 sm:flex-initial flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2.5 rounded-xl text-xs font-bold font-sans transition-all shadow-lg shadow-emerald-600/20 active:scale-95 cursor-pointer"
             >
-              <Plus className="h-4 w-4 animate-bounce" />
+              <Plus className="h-4 w-4" />
               Lançar Transação
             </button>
           )}
@@ -482,7 +537,7 @@ export default function TransactionsTab({
             <span className="text-[10px] text-slate-400">
               {isLedgerHidden
                 ? 'A planilha está ocultada para priorizar a visualização das Despesas Gerais / Parceladas.'
-                : `Exibindo ${filteredTransactions.length} lançamentos distribuídos em páginas de até 30 registros.`
+                : `Exibindo ${filteredTransactions.length} lançamentos distribuídos em páginas de até ${MAX_ROWS} registros.`
               }
             </span>
           </div>
@@ -513,13 +568,19 @@ export default function TransactionsTab({
         <>
           {/* Structured Filters Panels */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-premium space-y-4">
-        <div className="flex items-center justify-between pb-1.5 border-b border-slate-100">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
           <div className="flex items-center gap-2">
-            <Filter className="h-4 w-4 text-black" />
-            <h3 className="text-xs font-bold uppercase text-black tracking-wider">Filtros de Visibilidade</h3>
+            <Filter className="h-4 w-4 text-slate-800" />
+            <h3 className="text-xs font-bold uppercase text-slate-800 tracking-wider">Filtros de Visibilidade</h3>
+            {activeFilterCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-brand-50 text-brand-700 border border-brand-200 font-mono">
+                {activeFilterCount} {activeFilterCount === 1 ? 'ativo' : 'ativos'}
+              </span>
+            )}
           </div>
-          {(search || filterType !== 'all' || filterVehicle !== 'all' || filterCategory !== 'all' || filterStartDate || filterEndDate) && (
+          {activeFilterCount > 0 && (
             <button
+              type="button"
               onClick={handleClearFilters}
               className="flex items-center gap-1 text-[10px] font-extrabold text-rose-600 hover:text-rose-500 bg-rose-50 hover:bg-rose-100/80 px-2.5 py-1.5 rounded-lg transition-all cursor-pointer uppercase tracking-wider"
             >
@@ -529,29 +590,46 @@ export default function TransactionsTab({
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+        {/* Quick Period Presets Bar */}
+        <PeriodRangeBar
+          startDate={filterStartDate}
+          endDate={filterEndDate}
+          onChange={(start, end) => {
+            setFilterStartDate(start);
+            setFilterEndDate(end);
+            setCurrentPage(1);
+          }}
+        />
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
           {/* Text input search */}
           <div>
-            <label className="block text-[10px] font-bold text-black mb-1 uppercase">Buscar por texto</label>
+            <label className="block text-[10px] font-bold text-slate-700 mb-1 uppercase">Buscar por texto</label>
             <div className="relative">
               <input
                 type="text"
                 placeholder="Descrição, categoria..."
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="w-full pl-9 pr-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-black font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500"
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="w-full pl-9 pr-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500"
               />
-              <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-black" />
+              <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
             </div>
           </div>
 
           {/* Type filter */}
           <div>
-            <label className="block text-[10px] font-bold text-black mb-1 uppercase">Tipo de Lançamento</label>
+            <label className="block text-[10px] font-bold text-slate-700 mb-1 uppercase">Tipo de Lançamento</label>
             <select
               value={filterType}
-              onChange={(e) => setFilterType(e.target.value)}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-black font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500"
+              onChange={(e) => {
+                setFilterType(e.target.value);
+                setCurrentPage(1);
+              }}
+              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500"
             >
               <option value="all">Todos os Tipos</option>
               <option value="receita">Apenas Receitas (Aluguéis e Outros)</option>
@@ -563,13 +641,33 @@ export default function TransactionsTab({
             </select>
           </div>
 
+          {/* Status filter */}
+          <div>
+            <label className="block text-[10px] font-bold text-slate-700 mb-1 uppercase">Situação</label>
+            <select
+              value={filterStatus}
+              onChange={(e) => {
+                setFilterStatus(e.target.value as 'all' | 'realized' | 'pending');
+                setCurrentPage(1);
+              }}
+              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500"
+            >
+              <option value="all">Todas</option>
+              <option value="realized">Efetivados (No Caixa)</option>
+              <option value="pending">Previstos / Pendentes</option>
+            </select>
+          </div>
+
           {/* Vehicle linkage filter */}
           <div>
-            <label className="block text-[10px] font-bold text-black mb-1 uppercase">Filtro por Veículo</label>
+            <label className="block text-[10px] font-bold text-slate-700 mb-1 uppercase">Filtro por Veículo</label>
             <select
               value={filterVehicle}
-              onChange={(e) => setFilterVehicle(e.target.value)}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-black font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500"
+              onChange={(e) => {
+                setFilterVehicle(e.target.value);
+                setCurrentPage(1);
+              }}
+              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500"
             >
               <option value="all">Qualquer Veículo</option>
               {vehicles.map((v) => {
@@ -585,11 +683,14 @@ export default function TransactionsTab({
 
           {/* Category filter */}
           <div>
-            <label className="block text-[10px] font-bold text-black mb-1 uppercase">Filtrar Categoria</label>
+            <label className="block text-[10px] font-bold text-slate-700 mb-1 uppercase">Filtrar Categoria</label>
             <select
               value={filterCategory}
-              onChange={(e) => setFilterCategory(e.target.value)}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-black font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500"
+              onChange={(e) => {
+                setFilterCategory(e.target.value);
+                setCurrentPage(1);
+              }}
+              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500"
             >
               <option value="all">Todas as Categorias</option>
               {allCategories.map((cat, i) => (
@@ -602,23 +703,29 @@ export default function TransactionsTab({
 
           {/* Start Date */}
           <div>
-            <label className="block text-[10px] font-bold text-black mb-1 uppercase">De (Data)</label>
+            <label className="block text-[10px] font-bold text-slate-700 mb-1 uppercase">De (Data)</label>
             <input
               type="date"
               value={filterStartDate}
-              onChange={(e) => setFilterStartDate(e.target.value)}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-black font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500 font-mono"
+              onChange={(e) => {
+                setFilterStartDate(e.target.value);
+                setCurrentPage(1);
+              }}
+              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500 font-mono"
             />
           </div>
 
           {/* End Date */}
           <div>
-            <label className="block text-[10px] font-bold text-black mb-1 uppercase">Até (Data)</label>
+            <label className="block text-[10px] font-bold text-slate-700 mb-1 uppercase">Até (Data)</label>
             <input
               type="date"
               value={filterEndDate}
-              onChange={(e) => setFilterEndDate(e.target.value)}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-black font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500 font-mono"
+              onChange={(e) => {
+                setFilterEndDate(e.target.value);
+                setCurrentPage(1);
+              }}
+              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-brand-500 font-mono"
             />
           </div>
         </div>
@@ -694,13 +801,52 @@ export default function TransactionsTab({
         <div className="hidden md:block max-h-[825px] overflow-y-auto relative scrollbar-thin">
           <table className="w-full border-collapse">
             <thead className="sticky top-0 z-20 shadow-xs bg-slate-50">
-              <tr className="bg-slate-50 border-b border-slate-100 text-[10px] sm:text-[11px] font-bold text-slate-400 text-left uppercase tracking-wider select-none">
-                <th className="px-3 py-3 font-sans bg-slate-50">Data</th>
+              <tr className="bg-slate-50 border-b border-slate-100 text-[10px] sm:text-[11px] font-bold text-slate-500 text-left uppercase tracking-wider select-none">
+                <th className="px-3 py-3 font-sans bg-slate-50">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('date')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer uppercase"
+                  >
+                    <span>Data</span>
+                    {sortField === 'date' ? (
+                      sortDir === 'asc' ? <ArrowUp className="h-3 w-3 text-brand-600" /> : <ArrowDown className="h-3 w-3 text-brand-600" />
+                    ) : (
+                      <ArrowUpDown className="h-3 w-3 opacity-40" />
+                    )}
+                  </button>
+                </th>
                 <th className="px-3 py-3 font-sans bg-slate-50">Tipo</th>
-                <th className="px-3 py-3 font-sans bg-slate-50">Categoria</th>
+                <th className="px-3 py-3 font-sans bg-slate-50">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('category')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer uppercase"
+                  >
+                    <span>Categoria</span>
+                    {sortField === 'category' ? (
+                      sortDir === 'asc' ? <ArrowUp className="h-3 w-3 text-brand-600" /> : <ArrowDown className="h-3 w-3 text-brand-600" />
+                    ) : (
+                      <ArrowUpDown className="h-3 w-3 opacity-40" />
+                    )}
+                  </button>
+                </th>
                 <th className="px-3 py-3 font-sans bg-slate-50">Veículo / Locatário</th>
                 <th className="px-3 py-3 font-sans bg-slate-50">Descrição</th>
-                <th className="px-3 py-3 text-right font-sans bg-slate-50">Valor</th>
+                <th className="px-3 py-3 text-right font-sans bg-slate-50">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('value')}
+                    className="inline-flex items-center justify-end gap-1 hover:text-slate-900 cursor-pointer uppercase ml-auto"
+                  >
+                    <span>Valor</span>
+                    {sortField === 'value' ? (
+                      sortDir === 'asc' ? <ArrowUp className="h-3 w-3 text-brand-600" /> : <ArrowDown className="h-3 w-3 text-brand-600" />
+                    ) : (
+                      <ArrowUpDown className="h-3 w-3 opacity-40" />
+                    )}
+                  </button>
+                </th>
                 <th className="px-2 py-3 text-center font-sans bg-slate-50 w-16">Ações</th>
               </tr>
             </thead>
@@ -765,7 +911,7 @@ export default function TransactionsTab({
                     </td>
 
                     {/* Cash value */}
-                    <td className={`px-3 py-3 text-right font-mono text-xs sm:text-sm whitespace-nowrap ${isFuture ? 'text-slate-400 italic font-medium' : isPositive ? 'text-emerald-600 font-bold' : 'text-rose-600 font-normal'}`}>
+                    <td className={`px-3 py-3 text-right font-mono tabular-nums text-xs sm:text-sm whitespace-nowrap ${isFuture ? 'text-slate-400 italic font-medium' : isPositive ? 'text-emerald-600 font-bold' : 'text-rose-600 font-normal'}`}>
                       {isPositive ? '+' : '-'} {formatCurrency(t.value)}
                     </td>
 
@@ -975,7 +1121,7 @@ export default function TransactionsTab({
           <div className="flex items-center justify-between gap-2 mb-4">
             <div>
               <h3 className="font-display font-semibold text-slate-800 text-base flex items-center gap-2">
-                <CalendarDays className="h-5 w-5 text-indigo-500 animate-pulse" />
+                <CalendarDays className="h-5 w-5 text-indigo-500" />
                 Despesas e Lançamentos Futuros
               </h3>
               <p className="text-xs text-slate-400">Previsões lançadas com data posterior à atual (não somadas ao caixa).</p>

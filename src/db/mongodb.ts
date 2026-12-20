@@ -10,9 +10,7 @@ export const MAX_DAILY_BACKUPS = 5;
 
 let lastEnsuredDailyBackupDate = "";
 let dailyBackupInFlight: Promise<any> | null = null;
-
-// One-time atomic browser cache restoration token — empty string = normal operation mode
-export const ONE_TIME_CACHE_RESTORE_ID = "";
+const SNAPSHOT_MIN_INTERVAL_MS = 5 * 60 * 1000; // Avoid flooding 20 snapshots on rapid micro-edits
 
 /**
  * Returns the calendar date key (YYYY-MM-DD) in Brasília timezone (America/Sao_Paulo).
@@ -398,9 +396,6 @@ export async function safeLoadFromMongo(): Promise<{
   version: number;
   etag: string;
   updatedAt: string | null;
-  lastCacheRestoreId: string;
-  restorePending: boolean;
-  restoreId: string;
   summary?: ServerDataSummary;
 }> {
   const doc = await EletroflowModel.findOne({ key: "eletroflow_data" }).maxTimeMS(8000).lean();
@@ -410,22 +405,13 @@ export async function safeLoadFromMongo(): Promise<{
       version: 0,
       etag: computeDataEtag(0, null),
       updatedAt: null,
-      lastCacheRestoreId: "",
-      restorePending: false,
-      restoreId: ONE_TIME_CACHE_RESTORE_ID,
     };
   }
   const version = typeof doc.version === "number" && doc.version > 0 ? doc.version : 1;
   const updatedAt = doc.updatedAt ? new Date(doc.updatedAt) : new Date(0);
   const etag = computeDataEtag(version, updatedAt);
-  const lastCacheRestoreId =
-    typeof doc.lastCacheRestoreId === "string" ? doc.lastCacheRestoreId : "";
-  const restorePending =
-    Boolean(ONE_TIME_CACHE_RESTORE_ID) && lastCacheRestoreId !== ONE_TIME_CACHE_RESTORE_ID;
 
-  if (!restorePending) {
-    triggerLazyDailyBackupIfNeeded();
-  }
+  triggerLazyDailyBackupIfNeeded();
 
   return {
     found: true,
@@ -433,11 +419,57 @@ export async function safeLoadFromMongo(): Promise<{
     version,
     etag,
     updatedAt: doc.updatedAt ? updatedAt.toISOString() : null,
-    lastCacheRestoreId,
-    restorePending,
-    restoreId: ONE_TIME_CACHE_RESTORE_ID,
     summary: buildServerDataSummary(doc.data),
   };
+}
+
+async function archiveSnapshotIfNeeded(
+  existingDoc: any,
+  existingVersion: number,
+  options: { forceSnapshot: boolean; reason: string; actorEmail: string }
+): Promise<void> {
+  try {
+    if (!options.forceSnapshot) {
+      const latestSnap = await EletroflowSnapshotModel.findOne({ sourceKey: "eletroflow_data" })
+        .sort({ savedAt: -1 })
+        .select("savedAt")
+        .maxTimeMS(3000)
+        .lean();
+      if (latestSnap?.savedAt) {
+        const elapsed = Date.now() - new Date(latestSnap.savedAt).getTime();
+        if (elapsed < SNAPSHOT_MIN_INTERVAL_MS) {
+          return;
+        }
+      }
+    }
+
+    await EletroflowSnapshotModel.create({
+      sourceKey: "eletroflow_data",
+      version: existingVersion,
+      savedAt: new Date(),
+      reason: options.reason,
+      actorEmail: options.actorEmail,
+      txCount: Array.isArray(existingDoc.data.transactions) ? existingDoc.data.transactions.length : 0,
+      vehiclesCount: Array.isArray(existingDoc.data.vehicles) ? existingDoc.data.vehicles.length : 0,
+      rentalsCount: Array.isArray(existingDoc.data.rentals) ? existingDoc.data.rentals.length : 0,
+      cashEstimate: estimateCashFromPayload(existingDoc.data),
+      data: existingDoc.data,
+    });
+
+    const oldSnapshots = await EletroflowSnapshotModel.find({ sourceKey: "eletroflow_data" })
+      .sort({ savedAt: -1 })
+      .skip(MAX_SNAPSHOTS)
+      .select("_id")
+      .maxTimeMS(5000)
+      .lean();
+    if (oldSnapshots.length > 0) {
+      await EletroflowSnapshotModel.deleteMany({
+        _id: { $in: oldSnapshots.map((s: any) => s._id) },
+      }).maxTimeMS(5000);
+    }
+  } catch (snapErr) {
+    console.warn("[Database] Non-fatal snapshot archive error:", snapErr);
+  }
 }
 
 export async function safeSaveToMongo(
@@ -445,81 +477,27 @@ export async function safeSaveToMongo(
   options: {
     baseVersion?: number | null;
     forceReplace?: boolean;
-    oneTimeCacheRestoreId?: string;
     reason?: string;
     actorEmail?: string;
   } = {}
 ): Promise<
-  | { ok: true; version: number; etag: string; savedAt: string; restoredOneTime?: boolean }
+  | { ok: true; version: number; etag: string; savedAt: string }
   | { ok: false; status: number; code: string; error: string; currentVersion: number; currentEtag: string }
 > {
   const existingDoc = await EletroflowModel.findOne({ key: "eletroflow_data" }).maxTimeMS(8000).lean();
   const forceReplace = options.forceReplace === true;
-  const requestedRestoreId =
-    typeof options.oneTimeCacheRestoreId === "string" ? options.oneTimeCacheRestoreId.trim() : "";
-  const isOneTimeRestoreRequest =
-    Boolean(ONE_TIME_CACHE_RESTORE_ID) && requestedRestoreId === ONE_TIME_CACHE_RESTORE_ID;
 
   if (existingDoc && existingDoc.data) {
     const existingVersion =
       typeof existingDoc.version === "number" && existingDoc.version > 0 ? existingDoc.version : 1;
     const existingEtag = computeDataEtag(existingVersion, existingDoc.updatedAt);
-    const existingRestoreId =
-      typeof existingDoc.lastCacheRestoreId === "string" ? existingDoc.lastCacheRestoreId : "";
-    const restoreIsArmed =
-      Boolean(ONE_TIME_CACHE_RESTORE_ID) && existingRestoreId !== ONE_TIME_CACHE_RESTORE_ID;
 
-    if (isOneTimeRestoreRequest) {
-      if (!restoreIsArmed) {
-        return {
-          ok: false,
-          status: 409,
-          code: "ALREADY_RESTORED",
-          error: "A restauração única do cache já foi concluída. O aplicativo já está operando normalmente.",
-          currentVersion: existingVersion,
-          currentEtag: existingEtag,
-        };
-      }
-
-      if (!isAuthorizedAdminEmail(options.actorEmail || "", existingDoc.data)) {
-        return {
-          ok: false,
-          status: 403,
-          code: "UNAUTHORIZED_RESTORE",
-          error: "Apenas um administrador autenticado pode confirmar a restauração única do SGBD.",
-          currentVersion: existingVersion,
-          currentEtag: existingEtag,
-        };
-      }
-
+    if (!forceReplace) {
       if (
-        !Array.isArray(cleanPayload.vehicles) ||
-        cleanPayload.vehicles.length === 0 ||
-        !Array.isArray(cleanPayload.transactions) ||
-        cleanPayload.transactions.length === 0
+        options.baseVersion === null ||
+        options.baseVersion === undefined ||
+        !Number.isFinite(Number(options.baseVersion))
       ) {
-        return {
-          ok: false,
-          status: 400,
-          code: "EMPTY_RESTORE_CACHE",
-          error: "Cache do navegador vazio ou incompleto. Restauração bloqueada para proteger o SGBD.",
-          currentVersion: existingVersion,
-          currentEtag: existingEtag,
-        };
-      }
-    } else if (restoreIsArmed) {
-      return {
-        ok: false,
-        status: 409,
-        code: "RESTORE_PENDING",
-        error: "Restauração única do cache está aguardando confirmação. Nenhuma outra gravação é permitida até a conclusão.",
-        currentVersion: existingVersion,
-        currentEtag: existingEtag,
-      };
-    }
-
-    if (!forceReplace && !isOneTimeRestoreRequest) {
-      if (options.baseVersion === null || options.baseVersion === undefined || !Number.isFinite(Number(options.baseVersion))) {
         return {
           ok: false,
           status: 409,
@@ -542,7 +520,7 @@ export async function safeSaveToMongo(
       }
     }
 
-    const guard = checkDataLossGuard(existingDoc.data, cleanPayload, forceReplace || isOneTimeRestoreRequest);
+    const guard = checkDataLossGuard(existingDoc.data, cleanPayload, forceReplace);
     if (!guard.allowed) {
       return {
         ok: false,
@@ -554,56 +532,30 @@ export async function safeSaveToMongo(
       };
     }
 
-    // Save automatic rolling snapshot of the previous state before overwriting
-    try {
-      await EletroflowSnapshotModel.create({
-        sourceKey: "eletroflow_data",
-        version: existingVersion,
-        savedAt: new Date(),
-        reason: isOneTimeRestoreRequest
-          ? "before-one-time-cache-restore"
-          : options.reason || (forceReplace ? "before-force-replace" : "before-update"),
-        actorEmail: options.actorEmail || "",
-        txCount: Array.isArray(existingDoc.data.transactions) ? existingDoc.data.transactions.length : 0,
-        vehiclesCount: Array.isArray(existingDoc.data.vehicles) ? existingDoc.data.vehicles.length : 0,
-        rentalsCount: Array.isArray(existingDoc.data.rentals) ? existingDoc.data.rentals.length : 0,
-        cashEstimate: estimateCashFromPayload(existingDoc.data),
-        data: existingDoc.data,
-      });
+    const reason = options.reason || (forceReplace ? "before-force-replace" : "before-update");
+    const isHighRiskMutation =
+      forceReplace || reason.includes("restore") || reason.includes("import") || reason.includes("delete");
 
-      // Prune snapshots beyond MAX_SNAPSHOTS
-      const oldSnapshots = await EletroflowSnapshotModel.find({ sourceKey: "eletroflow_data" })
-        .sort({ savedAt: -1 })
-        .skip(MAX_SNAPSHOTS)
-        .select("_id")
-        .maxTimeMS(5000)
-        .lean();
-      if (oldSnapshots.length > 0) {
-        await EletroflowSnapshotModel.deleteMany({
-          _id: { $in: oldSnapshots.map((s: any) => s._id) },
-        }).maxTimeMS(5000);
-      }
-    } catch (snapErr) {
-      console.warn("[Database] Non-fatal snapshot archive error:", snapErr);
-    }
+    await archiveSnapshotIfNeeded(existingDoc, existingVersion, {
+      forceSnapshot: isHighRiskMutation,
+      reason,
+      actorEmail: options.actorEmail || "",
+    });
 
     const nextVersion = existingVersion + 1;
     const now = new Date();
 
-    // Atomic compare-and-swap update so concurrent writes or double restores cannot race
     const filter: any = { key: "eletroflow_data" };
-    const setPayload: any = { data: cleanPayload, version: nextVersion, updatedAt: now };
-
-    if (isOneTimeRestoreRequest) {
-      filter.lastCacheRestoreId = { $ne: ONE_TIME_CACHE_RESTORE_ID };
-      setPayload.lastCacheRestoreId = ONE_TIME_CACHE_RESTORE_ID;
-    } else if (!forceReplace) {
-      filter.$or = [{ version: existingVersion }, ...(existingVersion === 1 ? [{ version: { $exists: false } }] : [])];
+    if (!forceReplace) {
+      filter.$or = [
+        { version: existingVersion },
+        ...(existingVersion === 1 ? [{ version: { $exists: false } }] : []),
+      ];
     }
 
     const updated = await EletroflowModel.findOneAndUpdate(
       filter,
-      { $set: setPayload },
+      { $set: { data: cleanPayload, version: nextVersion, updatedAt: now } },
       { new: true }
     )
       .maxTimeMS(8000)
@@ -614,10 +566,8 @@ export async function safeSaveToMongo(
       return {
         ok: false,
         status: 409,
-        code: isOneTimeRestoreRequest ? "ALREADY_RESTORED" : "VERSION_CONFLICT",
-        error: isOneTimeRestoreRequest
-          ? "A restauração única já foi executada por outro dispositivo. Sincronizando dados válidos."
-          : "Outra atualização ocorreu simultaneamente. Sincronizando dados mais recentes.",
+        code: "VERSION_CONFLICT",
+        error: "Outra atualização ocorreu simultaneamente. Sincronizando dados mais recentes.",
         currentVersion: latest.version,
         currentEtag: latest.etag,
       };
@@ -630,7 +580,6 @@ export async function safeSaveToMongo(
       version: nextVersion,
       etag: computeDataEtag(nextVersion, finalUpdatedAt),
       savedAt: finalUpdatedAt.toISOString(),
-      restoredOneTime: isOneTimeRestoreRequest,
     };
   }
 
@@ -638,14 +587,7 @@ export async function safeSaveToMongo(
   const now = new Date();
   const created = await EletroflowModel.findOneAndUpdate(
     { key: "eletroflow_data" },
-    {
-      $set: {
-        data: cleanPayload,
-        version: 1,
-        lastCacheRestoreId: ONE_TIME_CACHE_RESTORE_ID,
-        updatedAt: now,
-      },
-    },
+    { $set: { data: cleanPayload, version: 1, updatedAt: now } },
     { upsert: true, new: true }
   )
     .maxTimeMS(8000)
@@ -657,7 +599,120 @@ export async function safeSaveToMongo(
     version: 1,
     etag: computeDataEtag(1, finalUpdatedAt),
     savedAt: finalUpdatedAt.toISOString(),
-    restoredOneTime: isOneTimeRestoreRequest,
+  };
+}
+
+const ALLOWED_PATCH_DOMAINS = new Set([
+  "vehicles",
+  "rentals",
+  "transactions",
+  "futureExpenses",
+  "users",
+  "accessLogs",
+  "interestedLeads",
+]);
+
+/**
+ * Partial domain mutation with schema validation, optimistic locking, and data-loss protection.
+ * Clients transmit only the modified domain arrays instead of the entire DB JSON.
+ */
+export async function safePatchMongo(
+  patch: Record<string, any>,
+  options: {
+    baseVersion?: number | null;
+    reason?: string;
+    actorEmail?: string;
+  } = {}
+): Promise<
+  | { ok: true; version: number; etag: string; savedAt: string; mergedData: any }
+  | { ok: false; status: number; code: string; error: string; currentVersion: number; currentEtag: string }
+> {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_PATCH",
+      error: "Patch inválido: esperado objeto com coleções alteradas.",
+      currentVersion: 0,
+      currentEtag: computeDataEtag(0, null),
+    };
+  }
+
+  const keys = Object.keys(patch).filter((k) => ALLOWED_PATCH_DOMAINS.has(k));
+  if (keys.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: "EMPTY_PATCH",
+      error: "Nenhum domínio válido encontrado na atualização parcial.",
+      currentVersion: 0,
+      currentEtag: computeDataEtag(0, null),
+    };
+  }
+
+  for (const key of keys) {
+    if (!Array.isArray(patch[key]) || containsUnsafeMongoKeys(patch[key])) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_PATCH_FIELD",
+        error: `Campo "${key}" inválido na atualização parcial.`,
+        currentVersion: 0,
+        currentEtag: computeDataEtag(0, null),
+      };
+    }
+  }
+
+  const existingDoc = await EletroflowModel.findOne({ key: "eletroflow_data" }).maxTimeMS(8000).lean();
+  if (!existingDoc || !existingDoc.data) {
+    return {
+      ok: false,
+      status: 404,
+      code: "DB_EMPTY",
+      error: "Base de dados principal ainda não inicializada.",
+      currentVersion: 0,
+      currentEtag: computeDataEtag(0, null),
+    };
+  }
+
+  const mergedPayload = {
+    vehicles: Array.isArray(existingDoc.data.vehicles) ? existingDoc.data.vehicles : [],
+    rentals: Array.isArray(existingDoc.data.rentals) ? existingDoc.data.rentals : [],
+    transactions: Array.isArray(existingDoc.data.transactions) ? existingDoc.data.transactions : [],
+    futureExpenses: Array.isArray(existingDoc.data.futureExpenses) ? existingDoc.data.futureExpenses : [],
+    users: Array.isArray(existingDoc.data.users) ? existingDoc.data.users : [],
+    accessLogs: Array.isArray(existingDoc.data.accessLogs) ? existingDoc.data.accessLogs : [],
+    interestedLeads: Array.isArray(existingDoc.data.interestedLeads) ? existingDoc.data.interestedLeads : [],
+  } as Record<string, any>;
+
+  for (const key of keys) {
+    mergedPayload[key] = patch[key];
+  }
+
+  const saveResult = await safeSaveToMongo(mergedPayload, {
+    baseVersion: options.baseVersion,
+    forceReplace: false,
+    reason: options.reason || `patch-${keys.join(",")}`,
+    actorEmail: options.actorEmail,
+  });
+
+  if (saveResult.ok === false || "error" in saveResult) {
+    return saveResult as {
+      ok: false;
+      status: number;
+      code: string;
+      error: string;
+      currentVersion: number;
+      currentEtag: string;
+    };
+  }
+
+  return {
+    ok: true,
+    version: saveResult.version,
+    etag: saveResult.etag,
+    savedAt: saveResult.savedAt,
+    mergedData: mergedPayload,
   };
 }
 
