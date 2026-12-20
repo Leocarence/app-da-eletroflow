@@ -1,79 +1,74 @@
-import mongoose, { Schema } from 'mongoose';
-import fs from 'fs';
-import path from 'path';
-
-let isConnected = false;
-
-const EletroflowDataSchema = new Schema({
-  key: { type: String, required: true, unique: true, default: "eletroflow_data" },
-  data: { type: Schema.Types.Mixed, required: true },
-  updatedAt: { type: Date, default: Date.now }
-}, { minimize: false, timestamps: { updatedAt: true, createdAt: false } });
-
-const EletroflowModel = (mongoose.models.EletroflowData || mongoose.model("EletroflowData", EletroflowDataSchema)) as any;
-
-async function connectToDatabase() {
-  if (isConnected && mongoose.connection.readyState === 1) return true;
-  const uri = process.env.MONGODB_URI;
-  if (!uri) return false;
-  try {
-    if (mongoose.connection.readyState === 1) {
-      isConnected = true;
-      return true;
-    }
-    await mongoose.connect(uri, {
-      serverSelectionTimeoutMS: 5000,
-      dbName: 'eletroflow',
-    });
-    isConnected = true;
-    return true;
-  } catch (error) {
-    console.error("MongoDB Connection Error:", error);
-    return false;
-  }
-}
+import {
+  connectToDatabase,
+  safeLoadFromMongo,
+  normalizeEtag,
+} from '../src/db/mongodb';
 
 export default async function handler(req: any, res: any) {
-  // CORS Configuration
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, ETag, If-None-Match, x-data-version'
+    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, ETag, If-None-Match, If-Match, x-data-version, x-base-version, x-user-email'
   );
-  res.setHeader('Access-Control-Expose-Headers', 'ETag');
+  res.setHeader('Access-Control-Expose-Headers', 'ETag, X-Data-Version, X-Data-Source');
+  res.setHeader('Cache-Control', 'no-cache');
 
   if (req.method === 'OPTIONS') {
     res.status(200).end();
     return;
   }
 
+  if (req.method !== 'GET') {
+    return res.status(405).json({ error: 'Method not allowed. Use GET.' });
+  }
+
   try {
-    try {
-      const dbConnected = await connectToDatabase();
-      if (dbConnected) {
-        const doc = await EletroflowModel.findOne({ key: "eletroflow_data" }).maxTimeMS(3000);
-        if (doc && doc.data) {
-          return res.status(200).json(doc.data);
-        }
-      }
-    } catch (mongoErr) {
-      console.warn("MongoDB query error in serverless:", mongoErr);
+    if (!process.env.MONGODB_URI) {
+      res.setHeader('X-Data-Source', 'db-unconfigured');
+      return res.status(503).json({
+        error: 'MONGODB_URI não configurada no ambiente de produção.',
+        code: 'DB_UNCONFIGURED',
+        isFallback: true,
+      });
     }
-    
-    // Serverless fallback to local JSON template if db is not connected or empty
-    const backupPath = path.join(process.cwd(), 'db_backup.json');
-    if (fs.existsSync(backupPath)) {
-      try {
-        const data = fs.readFileSync(backupPath, "utf-8");
-        return res.status(200).json(JSON.parse(data));
-      } catch (readErr) {
-        console.warn("Read db_backup error:", readErr);
-      }
+
+    const dbConnected = await connectToDatabase();
+    if (!dbConnected) {
+      // CRITICAL: Never serve stale bundled db_backup.json on cold-start or transient MongoDB failures!
+      res.setHeader('X-Data-Source', 'db-unavailable');
+      return res.status(503).json({
+        error: 'MongoDB temporariamente indisponível. Recarregue em instantes.',
+        code: 'DB_UNAVAILABLE',
+        isFallback: true,
+      });
     }
-    return res.status(200).json({ status: "empty" });
+
+    const loaded = await safeLoadFromMongo();
+    res.setHeader('ETag', loaded.etag);
+    res.setHeader('X-Data-Version', String(loaded.version));
+    res.setHeader('X-Data-Source', 'mongodb');
+
+    if (!loaded.found) {
+      return res.status(200).json({ status: 'empty' });
+    }
+
+    const clientEtag = normalizeEtag(
+      req.headers?.['if-none-match'] || req.headers?.['x-data-version']
+    );
+    if (clientEtag && clientEtag === normalizeEtag(loaded.etag)) {
+      return res.status(304).end();
+    }
+
+    return res.status(200).json(loaded.data);
   } catch (error: any) {
-    return res.status(200).json({ status: "empty" });
+    console.error('Vercel load-data api error:', error);
+    res.setHeader('X-Data-Source', 'db-unavailable');
+    return res.status(503).json({
+      error: 'Erro temporário ao ler dados do MongoDB.',
+      code: 'DB_UNAVAILABLE',
+      isFallback: true,
+    });
   }
 }

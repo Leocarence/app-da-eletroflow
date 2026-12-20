@@ -161,6 +161,70 @@ function float32To16kPcmBase64(input: Float32Array, inputSampleRate: number): st
   return btoa(binary);
 }
 
+// Downsample & encode Float32 chunks (48kHz/44.1kHz on iPhone) into a compact 16kHz 16-bit mono WAV base64 string
+function float32ChunksToWavBase64(chunks: Float32Array[], inputSampleRate: number): string {
+  let totalInputLen = 0;
+  for (const c of chunks) totalInputLen += c.length;
+  if (totalInputLen === 0) return '';
+
+  const merged = new Float32Array(totalInputLen);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+
+  const targetRate = 16000;
+  let samples: Float32Array;
+  if (inputSampleRate === targetRate) {
+    samples = merged;
+  } else {
+    const ratio = inputSampleRate / targetRate;
+    const newLength = Math.max(1, Math.round(merged.length / ratio));
+    samples = new Float32Array(newLength);
+    for (let i = 0; i < newLength; i++) {
+      const srcIdx = i * ratio;
+      const idx0 = Math.floor(srcIdx);
+      const idx1 = Math.min(idx0 + 1, merged.length - 1);
+      const frac = srcIdx - idx0;
+      samples[i] = merged[idx0] * (1 - frac) + merged[idx1] * frac;
+    }
+  }
+
+  const dataByteLen = samples.length * 2;
+  const buffer = new ArrayBuffer(44 + dataByteLen);
+  const view = new DataView(buffer);
+  const writeStr = (pos: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(pos + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataByteLen, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataByteLen, true);
+
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 // Decode 24kHz little-endian 16-bit PCM base64 to Float32Array
 function base64PcmToFloat32(base64: string): Float32Array {
   const binary = atob(base64);
@@ -275,6 +339,7 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [sessionSeconds, setSessionSeconds] = useState(0);
+  const [isUserSpeaking, setIsUserSpeaking] = useState(false);
 
   // Latest-prop refs so parent re-renders NEVER tear down or reboot the live session!
   const onCloseRef = useRef(onClose);
@@ -291,12 +356,27 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
 
   // Internal session refs (zero stale closures)
   const wsRef = useRef<WebSocket | null>(null);
+  const transportModeRef = useRef<'ws' | 'http_voice'>('ws');
+  const wsEverOpenedRef = useRef(false);
+  const wsHandshakeTimerRef = useRef<number | null>(null);
   const isLiveReadyRef = useRef(false);
   const isMutedRef = useRef(false);
   const isClosingIntentionallyRef = useRef(false);
   const reconnectAttemptsRef = useRef(0);
   const statusRef = useRef<LiveStatus>('connecting');
   const voiceNameRef = useRef(voiceName);
+  const pendingConfirmationRef = useRef<PendingConfirmation | null>(null);
+
+  // Serverless HTTPS Voice-Turn refs (instant fallback on Vercel / iPhone PWA)
+  const httpBusyRef = useRef(false);
+  const httpHistoryRef = useRef<Array<{ role: 'user' | 'model'; text: string }>>([]);
+  const httpAbortRef = useRef<AbortController | null>(null);
+  const httpAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const preRollChunksRef = useRef<Float32Array[]>([]);
+  const speechChunksRef = useRef<Float32Array[]>([]);
+  const isUserSpeakingRef = useRef(false);
+  const speechStartMsRef = useRef(0);
+  const lastVoiceMsRef = useRef(0);
 
   // Single unified native-rate AudioContext (fixes iOS Safari dual-AudioContext drop/silence)
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -329,6 +409,10 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
+
+  useEffect(() => {
+    pendingConfirmationRef.current = pendingConfirmation;
+  }, [pendingConfirmation]);
 
   useEffect(() => {
     voiceNameRef.current = voiceName;
@@ -372,11 +456,20 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
   const clearAudioPlaybackQueue = () => {
     for (const src of activeAudioSourcesRef.current) {
       try {
+        src.onended = null;
         src.stop();
         src.disconnect();
       } catch {}
     }
     activeAudioSourcesRef.current = [];
+    if (httpAudioElRef.current) {
+      try {
+        httpAudioElRef.current.onended = null;
+        httpAudioElRef.current.onerror = null;
+        httpAudioElRef.current.pause();
+        httpAudioElRef.current.currentTime = 0;
+      } catch {}
+    }
     if (audioCtxRef.current) {
       nextStartTimeRef.current = audioCtxRef.current.currentTime;
     } else {
@@ -552,7 +645,268 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
     } catch {}
   };
 
-  // Connect / reconnect WebSocket cleanly without stale onclose storms
+  const playWavAudio = async (base64Wav: string): Promise<void> => {
+    clearAudioPlaybackQueue();
+    if (isClosingIntentionallyRef.current) return;
+
+    const finishPlayback = () => {
+      httpBusyRef.current = false;
+      if (!isClosingIntentionallyRef.current) {
+        setStatus('listening');
+        setStatusDetail('Ouvindo você...');
+      }
+    };
+
+    const playViaHtmlAudioFallback = () => {
+      const el = httpAudioElRef.current;
+      if (!el || isClosingIntentionallyRef.current) {
+        finishPlayback();
+        return;
+      }
+      setStatus('speaking');
+      setStatusDetail('Skywalker respondendo...');
+      el.src = `data:audio/wav;base64,${base64Wav}`;
+      el.onended = () => finishPlayback();
+      el.onerror = () => finishPlayback();
+      el.play().catch(() => {
+        setNeedsAudioTap(true);
+        finishPlayback();
+      });
+    };
+
+    const ctx = audioCtxRef.current;
+    if (!ctx || ctx.state === 'closed') {
+      playViaHtmlAudioFallback();
+      return;
+    }
+
+    try {
+      if (ctx.state !== 'running') {
+        await ctx.resume().catch(() => {});
+      }
+      const binary = atob(base64Wav);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const decodedBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+      if (isClosingIntentionallyRef.current) return;
+
+      const source = ctx.createBufferSource();
+      source.buffer = decodedBuffer;
+      if (outputAnalyserRef.current) {
+        source.connect(outputAnalyserRef.current);
+      } else {
+        source.connect(ctx.destination);
+      }
+
+      activeAudioSourcesRef.current.push(source);
+      setStatus('speaking');
+      setStatusDetail('Skywalker respondendo...');
+
+      source.onended = () => {
+        activeAudioSourcesRef.current = activeAudioSourcesRef.current.filter((s) => s !== source);
+        if (activeAudioSourcesRef.current.length === 0) {
+          finishPlayback();
+        }
+      };
+
+      source.start(0);
+    } catch {
+      playViaHtmlAudioFallback();
+    }
+  };
+
+  // Switch instantly (<1s, zero reconnect loop) to Hands-Free HTTPS Voice Turn mode when WebSockets aren't available (e.g. Vercel Serverless / iPhone PWA)
+  const activateHttpVoiceMode = () => {
+    if (isClosingIntentionallyRef.current) return;
+    if (wsHandshakeTimerRef.current) {
+      window.clearTimeout(wsHandshakeTimerRef.current);
+      wsHandshakeTimerRef.current = null;
+    }
+    if (reconnectTimerRef.current) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (pingIntervalRef.current) {
+      window.clearInterval(pingIntervalRef.current);
+      pingIntervalRef.current = null;
+    }
+    if (wsRef.current) {
+      detachAndCloseSocket(wsRef.current);
+      wsRef.current = null;
+    }
+
+    transportModeRef.current = 'http_voice';
+    isLiveReadyRef.current = true;
+    httpBusyRef.current = false;
+    reconnectAttemptsRef.current = 0;
+    preRollChunksRef.current = [];
+    speechChunksRef.current = [];
+    isUserSpeakingRef.current = false;
+    setIsUserSpeaking(false);
+    setErrorMessage(null);
+    setStatus('listening');
+    setStatusDetail('Skywalker ao vivo — pode falar!');
+  };
+
+  const sendHttpVoiceTurnRef = useRef<
+    (opts: {
+      audioBase64?: string;
+      confirmDecision?: { confirmationId: string; approved: boolean };
+    }) => Promise<void>
+  >(async () => {});
+
+  sendHttpVoiceTurnRef.current = async ({ audioBase64, confirmDecision }) => {
+    if (isClosingIntentionallyRef.current) return;
+
+    clearAudioPlaybackQueue();
+    if (httpAbortRef.current) {
+      try {
+        httpAbortRef.current.abort();
+      } catch {}
+    }
+
+    const controller = new AbortController();
+    httpAbortRef.current = controller;
+    httpBusyRef.current = true;
+    isUserSpeakingRef.current = false;
+    setIsUserSpeaking(false);
+    setErrorMessage(null);
+    setStatus('thinking');
+    setStatusDetail(
+      confirmDecision ? 'Processando confirmação...' : 'Ouvindo e analisando sua fala...'
+    );
+
+    try {
+      const response = await fetch('/api/gestor-ia/voice-turn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          audioBase64,
+          audioMimeType: 'audio/wav',
+          voiceName: voiceNameRef.current,
+          history: httpHistoryRef.current.slice(-8),
+          liveData: trimLiveDataForWs(liveDataRef.current),
+          pendingConfirmation: pendingConfirmationRef.current,
+          confirmDecision: confirmDecision || null,
+        }),
+      });
+
+      if (isClosingIntentionallyRef.current) return;
+
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data?.error || 'Falha temporária ao processar áudio.');
+      }
+
+      if (data.silent) {
+        httpBusyRef.current = false;
+        setStatus('listening');
+        setStatusDetail('Ouvindo você...');
+        return;
+      }
+
+      const uText = typeof data.userText === 'string' ? data.userText.trim() : '';
+      const mText = typeof data.replyText === 'string' ? data.replyText.trim() : '';
+      const sources: LiveWebSource[] = Array.isArray(data.sources) ? data.sources : [];
+
+      if (uText) setUserCaption(uText);
+      if (mText) setModelCaption(mText);
+      if (sources.length > 0) {
+        setLiveSources(sources);
+      }
+
+      if (data.confirmationCleared) {
+        setPendingConfirmation(null);
+      }
+      if (data.confirmationRequest) {
+        setPendingConfirmation(data.confirmationRequest);
+      }
+
+      const executedActions: LiveExecutedAction[] = [];
+      if (data.executedAction && data.executedAction.name) {
+        setPendingConfirmation(null);
+        try {
+          onExecuteLiveActionRef.current(
+            data.executedAction.name,
+            data.executedAction.args || {}
+          );
+          executedActions.push({
+            name: data.executedAction.name,
+            args: data.executedAction.args || {},
+            summary: data.executedAction.summary || data.executedAction.name,
+          });
+          showNotificationRef.current(
+            `✓ Confirmado por voz: ${data.executedAction.summary || data.executedAction.name}`,
+            'success'
+          );
+        } catch (err) {
+          console.error('[Live HTTP Execute Action Error]:', err);
+        }
+      }
+
+      if (uText) httpHistoryRef.current.push({ role: 'user', text: uText });
+      if (mText) httpHistoryRef.current.push({ role: 'model', text: mText });
+      if (httpHistoryRef.current.length > 10) {
+        httpHistoryRef.current = httpHistoryRef.current.slice(-10);
+      }
+
+      if (uText || mText || executedActions.length > 0) {
+        try {
+          onCommitTurnToChatRef.current({
+            userText: uText,
+            modelText: mText,
+            sources: sources.length > 0 ? sources : undefined,
+            executedActions: executedActions.length > 0 ? executedActions : undefined,
+          });
+        } catch (err) {
+          console.error('[Skywalker Live HTTP Commit Turn Error]:', err);
+        }
+      }
+
+      if (typeof data.audioBase64 === 'string' && data.audioBase64.length > 100) {
+        await playWavAudio(data.audioBase64);
+      } else {
+        httpBusyRef.current = false;
+        setStatus('listening');
+        setStatusDetail('Ouvindo você...');
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || isClosingIntentionallyRef.current) {
+        httpBusyRef.current = false;
+        return;
+      }
+      console.error('[Skywalker Live HTTP Voice Turn Error]:', err);
+      httpBusyRef.current = false;
+      setErrorMessage(err?.message || 'Instabilidade temporária. Pode falar novamente.');
+      setStatus('listening');
+      setStatusDetail('Pronto — pode falar novamente');
+    }
+  };
+
+  const flushAndSendHttpSpeech = () => {
+    const chunks = speechChunksRef.current;
+    speechChunksRef.current = [];
+    preRollChunksRef.current = [];
+    isUserSpeakingRef.current = false;
+    setIsUserSpeaking(false);
+
+    if (chunks.length === 0 || !audioCtxRef.current) {
+      if (!isClosingIntentionallyRef.current && !httpBusyRef.current) {
+        setStatus('listening');
+        setStatusDetail('Ouvindo você...');
+      }
+      return;
+    }
+
+    const wavBase64 = float32ChunksToWavBase64(chunks, audioCtxRef.current.sampleRate);
+    if (!wavBase64) return;
+    void sendHttpVoiceTurnRef.current({ audioBase64: wavBase64 });
+  };
+
+  // Connect / reconnect WebSocket cleanly without stale onclose storms (auto-switches to serverless HTTPS voice mode if WS unsupported)
   const connectWebSocketRef = useRef<(isReconnect?: boolean, resetAttempts?: boolean) => void>(
     () => {}
   );
@@ -564,6 +918,10 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
       reconnectAttemptsRef.current = 0;
     }
 
+    if (wsHandshakeTimerRef.current) {
+      window.clearTimeout(wsHandshakeTimerRef.current);
+      wsHandshakeTimerRef.current = null;
+    }
     if (reconnectTimerRef.current) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -579,6 +937,8 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
       wsRef.current = null;
     }
     isLiveReadyRef.current = false;
+    wsEverOpenedRef.current = false;
+    transportModeRef.current = 'ws';
 
     setStatus(isReconnect ? 'reconnecting' : 'connecting');
     setStatusDetail(
@@ -588,8 +948,21 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/api/gestor-ia/live`;
-    const ws = new WebSocket(wsUrl);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      activateHttpVoiceMode();
+      return;
+    }
     wsRef.current = ws;
+
+    // If WebSocket handshake doesn't open within 3.5s (e.g. proxy or Vercel), seamlessly switch to serverless HTTPS Voice Mode
+    wsHandshakeTimerRef.current = window.setTimeout(() => {
+      if (wsRef.current === ws && !wsEverOpenedRef.current && !isClosingIntentionallyRef.current) {
+        activateHttpVoiceMode();
+      }
+    }, 3500);
 
     const scheduleReconnect = (reasonText: string) => {
       if (isClosingIntentionallyRef.current || wsRef.current !== ws) return;
@@ -620,6 +993,11 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
 
     ws.onopen = () => {
       if (wsRef.current !== ws || isClosingIntentionallyRef.current) return;
+      wsEverOpenedRef.current = true;
+      if (wsHandshakeTimerRef.current) {
+        window.clearTimeout(wsHandshakeTimerRef.current);
+        wsHandshakeTimerRef.current = null;
+      }
       try {
         ws.send(
           JSON.stringify({
@@ -774,6 +1152,10 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
       // Ignore stale socket close events!
       if (wsRef.current !== ws) return;
 
+      if (wsHandshakeTimerRef.current) {
+        window.clearTimeout(wsHandshakeTimerRef.current);
+        wsHandshakeTimerRef.current = null;
+      }
       isLiveReadyRef.current = false;
       if (pingIntervalRef.current) {
         window.clearInterval(pingIntervalRef.current);
@@ -781,12 +1163,17 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
       }
 
       if (!isClosingIntentionallyRef.current) {
+        // If WebSocket NEVER opened (e.g. Vercel Serverless hosting on iPhone PWA), immediately switch to HTTPS Voice Turn mode with ZERO reconnect loop!
+        if (!wsEverOpenedRef.current) {
+          activateHttpVoiceMode();
+          return;
+        }
         scheduleReconnect('Conexão de rede interrompida.');
       }
     };
 
     ws.onerror = () => {
-      // Handled cleanly by ws.onclose with backoff
+      // Handled cleanly by ws.onclose (instant HTTP fallback if never opened, or backoff reconnect)
     };
   };
 
@@ -794,11 +1181,27 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
   const teardownAll = () => {
     isClosingIntentionallyRef.current = true;
     isLiveReadyRef.current = false;
+    httpBusyRef.current = false;
+    isUserSpeakingRef.current = false;
+    preRollChunksRef.current = [];
+    speechChunksRef.current = [];
+
+    if (httpAbortRef.current) {
+      try {
+        httpAbortRef.current.abort();
+      } catch {}
+      httpAbortRef.current = null;
+    }
+
     flushTurnToChat();
     clearAudioPlaybackQueue();
     clearMediaSession();
     releaseWakeLock();
 
+    if (wsHandshakeTimerRef.current) {
+      window.clearTimeout(wsHandshakeTimerRef.current);
+      wsHandshakeTimerRef.current = null;
+    }
     if (reconnectTimerRef.current) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -851,7 +1254,15 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
 
     isClosingIntentionallyRef.current = false;
     isLiveReadyRef.current = false;
+    transportModeRef.current = 'ws';
+    wsEverOpenedRef.current = false;
+    httpBusyRef.current = false;
+    httpHistoryRef.current = [];
+    preRollChunksRef.current = [];
+    speechChunksRef.current = [];
+    isUserSpeakingRef.current = false;
     reconnectAttemptsRef.current = 0;
+    setIsUserSpeaking(false);
     setSessionSeconds(0);
     setUserCaption('');
     setModelCaption('');
@@ -968,15 +1379,73 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
           if (isMutedRef.current || isClosingIntentionallyRef.current || !isLiveReadyRef.current) {
             return;
           }
-          const ws = wsRef.current;
-          if (!ws || ws.readyState !== WebSocket.OPEN) return;
-          // Avoid backpressure flooding on slow cellular networks
-          if (ws.bufferedAmount > 256 * 1024) return;
           const channelData = e.inputBuffer.getChannelData(0);
-          const base64 = float32To16kPcmBase64(channelData, audioCtx.sampleRate);
-          try {
-            ws.send(JSON.stringify({ type: 'audio', data: base64 }));
-          } catch {}
+
+          if (transportModeRef.current === 'ws') {
+            const ws = wsRef.current;
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            // Avoid backpressure flooding on slow cellular networks
+            if (ws.bufferedAmount > 256 * 1024) return;
+            const base64 = float32To16kPcmBase64(channelData, audioCtx.sampleRate);
+            try {
+              ws.send(JSON.stringify({ type: 'audio', data: base64 }));
+            } catch {}
+            return;
+          }
+
+          // Hands-free Voice Activity Detection (VAD) for serverless HTTPS Voice Turn mode
+          if (httpBusyRef.current) return;
+
+          let sumSq = 0;
+          for (let i = 0; i < channelData.length; i++) {
+            sumSq += channelData[i] * channelData[i];
+          }
+          const rms = Math.sqrt(sumSq / channelData.length);
+          const now = Date.now();
+          const frameCopy = new Float32Array(channelData);
+
+          const SPEECH_START_RMS = 0.018;
+          const SPEECH_KEEP_RMS = 0.013;
+          const SILENCE_END_MS = 1200;
+          const MIN_SPEECH_MS = 380;
+          const MAX_UTTERANCE_MS = 18000;
+
+          if (!isUserSpeakingRef.current) {
+            preRollChunksRef.current.push(frameCopy);
+            if (preRollChunksRef.current.length > 4) {
+              preRollChunksRef.current.shift();
+            }
+            if (rms >= SPEECH_START_RMS) {
+              isUserSpeakingRef.current = true;
+              setIsUserSpeaking(true);
+              speechStartMsRef.current = now;
+              lastVoiceMsRef.current = now;
+              speechChunksRef.current = [...preRollChunksRef.current, frameCopy];
+              preRollChunksRef.current = [];
+              setErrorMessage(null);
+              setStatus('listening');
+              setStatusDetail('Ouvindo sua fala...');
+            }
+          } else {
+            speechChunksRef.current.push(frameCopy);
+            if (rms >= SPEECH_KEEP_RMS) {
+              lastVoiceMsRef.current = now;
+            }
+            const elapsedSpeech = now - speechStartMsRef.current;
+            const elapsedSilence = now - lastVoiceMsRef.current;
+
+            if (elapsedSpeech >= MAX_UTTERANCE_MS) {
+              flushAndSendHttpSpeech();
+            } else if (elapsedSilence >= SILENCE_END_MS && elapsedSpeech >= MIN_SPEECH_MS) {
+              flushAndSendHttpSpeech();
+            } else if (elapsedSilence >= 900 && elapsedSpeech < MIN_SPEECH_MS) {
+              // Ignore brief ambient clicks/bumps
+              speechChunksRef.current = [];
+              isUserSpeakingRef.current = false;
+              setIsUserSpeaking(false);
+              setStatusDetail('Ouvindo você...');
+            }
+          }
         };
 
         // 4. Activate Media Session & Wake Lock on mobile
@@ -987,7 +1456,7 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
           acquireWakeLock();
         }
 
-        // 5. Connect WebSocket to Gemini Live Bridge
+        // 5. Connect WebSocket to Gemini Live Bridge (auto-switches to serverless HTTPS voice mode if WS unsupported)
         connectWebSocketRef.current(false, true);
       } catch (err: any) {
         console.error('[Skywalker Live Boot Error]:', err);
@@ -1004,7 +1473,7 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
 
     boot();
 
-    // Mobile lock/unlock & network recovery listener (ONLY reconnects if socket is actually CLOSED)
+    // Mobile lock/unlock & network recovery listener (ONLY reconnects if using WS and socket is CLOSED)
     const handleVisibilityOrWake = () => {
       if (isClosingIntentionallyRef.current) return;
       resumeAudioIfNeeded();
@@ -1013,6 +1482,7 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
         if (wakeLockDesiredRef.current) {
           acquireWakeLock();
         }
+        if (transportModeRef.current === 'http_voice') return;
         const ws = wsRef.current;
         // CRITICAL: Never kill a CONNECTING or OPEN socket on iOS permission/notification visibility flips!
         if (!ws || ws.readyState === WebSocket.CLOSED) {
@@ -1023,6 +1493,14 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
 
     const handleOnline = () => {
       if (isClosingIntentionallyRef.current) return;
+      if (transportModeRef.current === 'http_voice') {
+        setErrorMessage(null);
+        if (!httpBusyRef.current) {
+          setStatus('listening');
+          setStatusDetail('Ouvindo você...');
+        }
+        return;
+      }
       const ws = wsRef.current;
       if (!ws || ws.readyState === WebSocket.CLOSED) {
         connectWebSocketRef.current(true, true);
@@ -1185,7 +1663,7 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
     resumeAudioIfNeeded();
     setVoiceName(newVoice);
     voiceNameRef.current = newVoice;
-    if (isOpen) {
+    if (isOpen && transportModeRef.current === 'ws') {
       connectWebSocketRef.current(true, true);
     }
   };
@@ -1193,6 +1671,16 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
   const handleConfirmButton = (approved: boolean) => {
     resumeAudioIfNeeded();
     if (!pendingConfirmation) return;
+
+    if (transportModeRef.current === 'http_voice') {
+      const conf = pendingConfirmation;
+      setPendingConfirmation(null);
+      void sendHttpVoiceTurnRef.current({
+        confirmDecision: { confirmationId: conf.id, approved },
+      });
+      return;
+    }
+
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(
@@ -1204,6 +1692,24 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
       );
     }
     setPendingConfirmation(null);
+  };
+
+  const handleOrbTap = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    resumeAudioIfNeeded();
+    if (transportModeRef.current !== 'http_voice') return;
+
+    if (statusRef.current === 'speaking') {
+      clearAudioPlaybackQueue();
+      httpBusyRef.current = false;
+      setStatus('listening');
+      setStatusDetail('Ouvindo você...');
+      return;
+    }
+
+    if (isUserSpeakingRef.current && speechChunksRef.current.length > 0 && !httpBusyRef.current) {
+      flushAndSendHttpSpeech();
+    }
   };
 
   if (!isOpen) return null;
@@ -1228,6 +1734,12 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
         loop
         playsInline
         preload="auto"
+        className="fixed w-px h-px opacity-0 pointer-events-none"
+      />
+      {/* Fallback HTML5 audio element for WAV TTS playback if WebAudio decodeAudioData fails */}
+      <audio
+        ref={httpAudioElRef}
+        playsInline
         className="fixed w-px h-px opacity-0 pointer-events-none"
       />
 
@@ -1321,12 +1833,15 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
           </button>
         )}
 
-        <div className="relative flex items-center justify-center">
+        <div
+          onClick={handleOrbTap}
+          className="relative flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
+        >
           <canvas
             ref={canvasRef}
             className="w-[220px] h-[220px] sm:w-[280px] sm:h-[280px]"
           />
-          {status === 'connecting' || status === 'reconnecting' ? (
+          {status === 'connecting' || status === 'reconnecting' || status === 'thinking' ? (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
               <Loader2 className="h-7 w-7 text-white/90 animate-spin" />
             </div>
@@ -1348,7 +1863,11 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
           </p>
           <p className="text-[11px] text-slate-400">
             {status === 'speaking'
-              ? 'Você pode interromper falando a qualquer momento'
+              ? transportModeRef.current === 'http_voice'
+                ? 'Toque na esfera para interromper e falar'
+                : 'Você pode interromper falando a qualquer momento'
+              : isUserSpeaking && transportModeRef.current === 'http_voice'
+              ? 'Captando sua voz • pare de falar ou toque na esfera para enviar'
               : wakeLockActive
               ? 'Tela ativa + áudio em segundo plano protegidos'
               : 'Áudio contínuo pronto para celular e tela bloqueada'}
@@ -1367,11 +1886,18 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
               onClick={(e) => {
                 e.stopPropagation();
                 resumeAudioIfNeeded();
-                connectWebSocketRef.current(true, true);
+                if (transportModeRef.current === 'http_voice') {
+                  setErrorMessage(null);
+                  httpBusyRef.current = false;
+                  setStatus('listening');
+                  setStatusDetail('Ouvindo você...');
+                } else {
+                  connectWebSocketRef.current(true, true);
+                }
               }}
               className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition-colors cursor-pointer"
             >
-              Tentar reconectar agora
+              {transportModeRef.current === 'http_voice' ? 'Continuar falando' : 'Tentar reconectar agora'}
             </button>
           </div>
         )}

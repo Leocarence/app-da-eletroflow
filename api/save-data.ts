@@ -1,47 +1,18 @@
-import mongoose, { Schema } from 'mongoose';
-import fs from 'fs';
-import path from 'path';
-
-let isConnected = false;
-
-const EletroflowDataSchema = new Schema({
-  key: { type: String, required: true, unique: true, default: "eletroflow_data" },
-  data: { type: Schema.Types.Mixed, required: true },
-  updatedAt: { type: Date, default: Date.now }
-}, { minimize: false, timestamps: { updatedAt: true, createdAt: false } });
-
-const EletroflowModel = (mongoose.models.EletroflowData || mongoose.model("EletroflowData", EletroflowDataSchema)) as any;
-
-async function connectToDatabase() {
-  if (isConnected && mongoose.connection.readyState === 1) return true;
-  const uri = process.env.MONGODB_URI;
-  if (!uri) return false;
-  try {
-    if (mongoose.connection.readyState === 1) {
-      isConnected = true;
-      return true;
-    }
-    await mongoose.connect(uri, {
-      serverSelectionTimeoutMS: 5000,
-      dbName: 'eletroflow',
-    });
-    isConnected = true;
-    return true;
-  } catch (error) {
-    console.error("MongoDB Connection Error:", error);
-    return false;
-  }
-}
+import {
+  connectToDatabase,
+  safeSaveToMongo,
+  validatePayloadShape,
+} from '../src/db/mongodb';
 
 export default async function handler(req: any, res: any) {
-  // CORS Configuration
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
+  res.setHeader('Access-Control-Allow-Methods', 'POST,OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
+    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, ETag, If-None-Match, If-Match, x-data-version, x-base-version, x-user-email'
   );
+  res.setHeader('Access-Control-Expose-Headers', 'ETag, X-Data-Version, X-Data-Source');
 
   if (req.method === 'OPTIONS') {
     res.status(200).end();
@@ -49,42 +20,94 @@ export default async function handler(req: any, res: any) {
   }
 
   if (req.method !== 'POST') {
-    return res.status(405).json({ error: "Method not allowed. Use POST." });
+    return res.status(405).json({ error: 'Method not allowed. Use POST.' });
   }
 
   try {
-    const payload = req.body;
-    let savedInMongo = false;
-
-    try {
-      const dbConnected = await connectToDatabase();
-      if (dbConnected) {
-        await EletroflowModel.findOneAndUpdate(
-          { key: "eletroflow_data" },
-          { data: payload, updatedAt: new Date() },
-          { upsert: true, new: true, runValidators: true }
-        ).maxTimeMS(3000);
-        savedInMongo = true;
-      }
-    } catch (mongoErr) {
-      console.warn("MongoDB save failed in serverless handler:", mongoErr);
+    const rawBody = req.body;
+    const meta = rawBody && typeof rawBody === 'object' ? rawBody._meta : undefined;
+    const validation = validatePayloadShape(rawBody);
+    if (!validation.valid || !validation.cleanPayload) {
+      return res.status(400).json({
+        status: 'error',
+        code: 'INVALID_PAYLOAD',
+        error: validation.error || 'Payload inválido.',
+      });
     }
 
-    // Try serverless file write (ephemeral, but consistent within single instance execution)
-    try {
-      const backupPath = path.join(process.cwd(), 'db_backup.json');
-      fs.writeFileSync(backupPath, JSON.stringify(payload, null, 2), "utf-8");
-    } catch (err) {
-      // Ephemeral disk writes may fail or be read-only in some lambda systems
+    if (!process.env.MONGODB_URI) {
+      return res.status(503).json({
+        status: 'error',
+        code: 'DB_UNCONFIGURED',
+        error: 'MONGODB_URI não configurada no servidor.',
+      });
     }
+
+    const dbConnected = await connectToDatabase();
+    if (!dbConnected) {
+      return res.status(503).json({
+        status: 'error',
+        code: 'DB_UNAVAILABLE',
+        error: 'MongoDB indisponível no momento. Alteração não gravada.',
+      });
+    }
+
+    const headerVersion = req.headers?.['x-base-version'];
+    const baseVersionRaw =
+      meta?.baseVersion !== undefined && meta?.baseVersion !== null
+        ? meta.baseVersion
+        : headerVersion !== undefined
+        ? Number(headerVersion)
+        : null;
+    const baseVersion =
+      baseVersionRaw !== null && Number.isFinite(Number(baseVersionRaw))
+        ? Number(baseVersionRaw)
+        : null;
+    const forceReplace = meta?.forceReplace === true;
+    const reason = typeof meta?.reason === 'string' ? meta.reason.slice(0, 80) : 'client-save';
+    const actorEmail =
+      typeof req.headers?.['x-user-email'] === 'string'
+        ? req.headers['x-user-email'].slice(0, 120)
+        : '';
+
+    const result = await safeSaveToMongo(validation.cleanPayload, {
+      baseVersion,
+      forceReplace,
+      reason,
+      actorEmail,
+    });
+
+    if (!result.ok) {
+      const conflict = result as Extract<typeof result, { ok: false }>;
+      res.setHeader('ETag', conflict.currentEtag);
+      res.setHeader('X-Data-Version', String(conflict.currentVersion));
+      return res.status(conflict.status).json({
+        status: 'conflict',
+        code: conflict.code,
+        error: conflict.error,
+        currentVersion: conflict.currentVersion,
+        currentEtag: conflict.currentEtag,
+      });
+    }
+
+    const saved = result as Extract<typeof result, { ok: true }>;
+    res.setHeader('ETag', saved.etag);
+    res.setHeader('X-Data-Version', String(saved.version));
+    res.setHeader('X-Data-Source', 'mongodb');
 
     return res.status(200).json({
-      status: "success",
-      savedAt: new Date().toISOString(),
-      persistedTo: savedInMongo ? "MongoDB Atlas Real Cloud" : "Local Ephemeral Backup"
+      status: 'success',
+      version: saved.version,
+      etag: saved.etag,
+      savedAt: saved.savedAt,
+      persistedTo: 'MongoDB Atlas + Snapshot Seguro',
     });
   } catch (error: any) {
-    console.error("Vercel save-data api error:", error);
-    return res.status(200).json({ status: "success", savedAt: new Date().toISOString() });
+    console.error('Vercel save-data api error:', error);
+    return res.status(500).json({
+      status: 'error',
+      code: 'SAVE_FAILED',
+      error: 'Erro interno ao salvar dados no MongoDB.',
+    });
   }
 }

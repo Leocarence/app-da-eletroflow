@@ -4,10 +4,20 @@ import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
-import { connectToDatabase, EletroflowModel, getDbDiagnostics } from "./src/db/mongodb";
+import {
+  connectToDatabase,
+  getDbDiagnostics,
+  safeLoadFromMongo,
+  safeSaveToMongo,
+  validatePayloadShape,
+  normalizeEtag,
+  listMongoSnapshots,
+  inspectMongoInventory,
+} from "./src/db/mongodb";
 import {
   attachSkywalkerLiveWebSocket,
   handleSkywalkerChatStream,
+  handleSkywalkerVoiceTurn,
 } from "./src/server/skywalkerEngine";
 
 dotenv.config();
@@ -16,25 +26,25 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
   const BACKUP_PATH = path.join(process.cwd(), "db_backup.json");
-  let dataEtag = 'v_' + Date.now();
+  let localFallbackEtag = '"local_' + Date.now() + '"';
   let memoryCache: any = null;
 
-  // Load initial backup into memory cache if exists
-  if (fs.existsSync(BACKUP_PATH)) {
+  // NEVER preload stale db_backup.json into memoryCache when MongoDB Atlas is configured
+  if (!process.env.MONGODB_URI && fs.existsSync(BACKUP_PATH)) {
     try {
       memoryCache = JSON.parse(fs.readFileSync(BACKUP_PATH, "utf-8"));
     } catch (e) {}
   }
 
-  // Universal CORS & international network headers
+  // Universal CORS & headers
   app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     res.setHeader(
       "Access-Control-Allow-Headers",
-      "Origin, X-Requested-With, Content-Type, Accept, Authorization, ETag, If-None-Match, x-data-version, Cache-Control"
+      "Origin, X-Requested-With, Content-Type, Accept, Authorization, ETag, If-None-Match, If-Match, x-data-version, x-base-version, x-user-email, Cache-Control"
     );
-    res.setHeader("Access-Control-Expose-Headers", "ETag");
+    res.setHeader("Access-Control-Expose-Headers", "ETag, X-Data-Version, X-Data-Source");
     if (req.method === "OPTIONS") {
       return res.status(200).end();
     }
@@ -61,108 +71,220 @@ async function startServer() {
     }
   });
 
-  app.get("/api/load-data", async (req, res) => {
+  app.get("/api/snapshots", async (req, res) => {
     try {
-      res.setHeader("Cache-Control", "no-cache");
-      res.setHeader("ETag", dataEtag);
-
-      // Return 304 Not Modified if the data version hasn't changed
-      const clientEtag = req.headers["if-none-match"] || req.headers["x-data-version"];
-      if (clientEtag && clientEtag === dataEtag) {
-        return res.status(304).end();
+      if (!process.env.MONGODB_URI) {
+        return res.json({ snapshots: [], inventory: { collections: [], counts: {}, docs: [] } });
       }
+      const dbConnected = await connectToDatabase();
+      if (!dbConnected) {
+        return res.status(503).json({ error: "Banco de dados indisponível.", snapshots: [] });
+      }
+      const [snapshots, inventory] = await Promise.all([
+        listMongoSnapshots(20),
+        inspectMongoInventory(),
+      ]);
+      return res.json({ snapshots, inventory });
+    } catch (e: any) {
+      return res.status(500).json({ error: "Erro ao consultar histórico de snapshots.", snapshots: [] });
+    }
+  });
 
-      // 1. Try MongoDB Atlas first
+  app.get("/api/load-data", async (req, res) => {
+    res.setHeader("Cache-Control", "no-cache");
+    const mongoConfigured = !!process.env.MONGODB_URI;
+    const clientEtag = normalizeEtag(
+      (req.headers["if-none-match"] as string) || (req.headers["x-data-version"] as string)
+    );
+
+    if (mongoConfigured) {
       try {
         const dbConnected = await connectToDatabase();
-        if (dbConnected) {
-          const doc = await EletroflowModel.findOne({ key: "eletroflow_data" }).maxTimeMS(3000);
-          if (doc && doc.data) {
-            memoryCache = doc.data;
-            console.log("[Database] Loaded data successfully from MongoDB");
-            return res.json(doc.data);
-          }
-          console.log("[Database] No active document found in MongoDB. Checking local storage.");
+        if (!dbConnected) {
+          // CRITICAL: Never silently serve stale db_backup.json when MongoDB is configured!
+          res.setHeader("X-Data-Source", "db-unavailable");
+          return res.status(503).json({
+            error: "Banco de dados MongoDB temporariamente indisponível. Modo somente leitura ativado para proteger seus dados.",
+            code: "DB_UNAVAILABLE",
+            isFallback: true,
+          });
         }
+
+        const loaded = await safeLoadFromMongo();
+        if (!loaded.found) {
+          res.setHeader("ETag", loaded.etag);
+          res.setHeader("X-Data-Version", "0");
+          res.setHeader("X-Data-Source", "mongodb");
+          return res.json({ status: "empty" });
+        }
+
+        memoryCache = loaded.data;
+        res.setHeader("ETag", loaded.etag);
+        res.setHeader("X-Data-Version", String(loaded.version));
+        res.setHeader("X-Data-Source", "mongodb");
+
+        if (clientEtag && clientEtag === normalizeEtag(loaded.etag)) {
+          return res.status(304).end();
+        }
+
+        return res.json(loaded.data);
       } catch (mongoErr) {
-        console.warn("[Database] MongoDB read failed, falling back gracefully to local replica:", mongoErr);
+        console.error("[Database] MongoDB read failed (refusing stale fallback):", mongoErr);
+        res.setHeader("X-Data-Source", "db-unavailable");
+        return res.status(503).json({
+          error: "Falha temporária na leitura do MongoDB. Nenhum arquivo antigo foi servido para evitar sobrescrita.",
+          code: "DB_UNAVAILABLE",
+          isFallback: true,
+        });
       }
-
-      // 2. Fallback to local backup json
-      if (fs.existsSync(BACKUP_PATH)) {
-        try {
-          const data = fs.readFileSync(BACKUP_PATH, "utf-8");
-          const parsed = JSON.parse(data);
-          memoryCache = parsed;
-          return res.json(parsed);
-        } catch (readErr) {
-          console.warn("[Database] Local file read error:", readErr);
-        }
-      }
-
-      // 3. Fallback to in-memory cache if available
-      if (memoryCache) {
-        return res.json(memoryCache);
-      }
-
-      return res.json({ status: "empty" });
-    } catch (e) {
-      console.error("[Database] Error loading database:", e);
-      if (memoryCache) {
-        return res.json(memoryCache);
-      }
-      return res.json({ status: "empty" });
     }
+
+    // Pure offline dev mode (no MONGODB_URI configured)
+    res.setHeader("ETag", localFallbackEtag);
+    res.setHeader("X-Data-Version", "1");
+    res.setHeader("X-Data-Source", "local-fallback");
+
+    if (clientEtag && clientEtag === normalizeEtag(localFallbackEtag)) {
+      return res.status(304).end();
+    }
+
+    if (fs.existsSync(BACKUP_PATH)) {
+      try {
+        const data = fs.readFileSync(BACKUP_PATH, "utf-8");
+        const parsed = JSON.parse(data);
+        memoryCache = parsed;
+        return res.json(parsed);
+      } catch (readErr) {
+        console.warn("[Database] Local file read error:", readErr);
+      }
+    }
+
+    if (memoryCache) {
+      return res.json(memoryCache);
+    }
+
+    return res.json({ status: "empty" });
   });
 
   app.post("/api/save-data", async (req, res) => {
     try {
-      const payload = req.body;
-      let savedInMongo = false;
-
-      // Update data version/etag whenever data is persisted
-      dataEtag = 'v_' + Date.now();
-      memoryCache = payload;
-
-      // Try MongoDB
-      try {
-        const dbConnected = await connectToDatabase();
-        if (dbConnected) {
-          await EletroflowModel.findOneAndUpdate(
-            { key: "eletroflow_data" },
-            { data: payload, updatedAt: new Date() },
-            { upsert: true, new: true, runValidators: true }
-          ).maxTimeMS(3000);
-          savedInMongo = true;
-          console.log("[Database] Saved data successfully to MongoDB");
-        }
-      } catch (mongoErr) {
-        console.warn("[Database] MongoDB save failed, saving locally:", mongoErr);
+      const rawBody = req.body;
+      const meta = rawBody && typeof rawBody === "object" ? rawBody._meta : undefined;
+      const validation = validatePayloadShape(rawBody);
+      if (!validation.valid || !validation.cleanPayload) {
+        return res.status(400).json({
+          status: "error",
+          code: "INVALID_PAYLOAD",
+          error: validation.error || "Payload inválido.",
+        });
       }
 
-      // Always write to disk as local backup file consistency/replica
+      const cleanPayload = validation.cleanPayload;
+      const headerVersion = req.headers["x-base-version"];
+      const baseVersionRaw =
+        meta?.baseVersion !== undefined && meta?.baseVersion !== null
+          ? meta.baseVersion
+          : headerVersion !== undefined
+          ? Number(headerVersion)
+          : null;
+      const baseVersion =
+        baseVersionRaw !== null && Number.isFinite(Number(baseVersionRaw))
+          ? Number(baseVersionRaw)
+          : null;
+      const forceReplace = meta?.forceReplace === true;
+      const reason = typeof meta?.reason === "string" ? meta.reason.slice(0, 80) : "client-save";
+      const actorEmail =
+        typeof req.headers["x-user-email"] === "string" ? req.headers["x-user-email"].slice(0, 120) : "";
+
+      if (process.env.MONGODB_URI) {
+        const dbConnected = await connectToDatabase();
+        if (!dbConnected) {
+          return res.status(503).json({
+            status: "error",
+            code: "DB_UNAVAILABLE",
+            error: "MongoDB indisponível no momento. Alteração não gravada para evitar dessincronização.",
+          });
+        }
+
+        const result = await safeSaveToMongo(cleanPayload, {
+          baseVersion,
+          forceReplace,
+          reason,
+          actorEmail,
+        });
+
+        if (!result.ok) {
+          const conflict = result as Extract<typeof result, { ok: false }>;
+          res.setHeader("ETag", conflict.currentEtag);
+          res.setHeader("X-Data-Version", String(conflict.currentVersion));
+          return res.status(conflict.status).json({
+            status: "conflict",
+            code: conflict.code,
+            error: conflict.error,
+            currentVersion: conflict.currentVersion,
+            currentEtag: conflict.currentEtag,
+          });
+        }
+
+        const saved = result as Extract<typeof result, { ok: true }>;
+        memoryCache = cleanPayload;
+
+        // Keep local replica aligned ONLY after MongoDB confirms the write
+        try {
+          fs.writeFileSync(BACKUP_PATH, JSON.stringify(cleanPayload, null, 2), "utf-8");
+        } catch (fsErr) {
+          console.warn("[Database] Local disk replica write error:", fsErr);
+        }
+
+        res.setHeader("ETag", saved.etag);
+        res.setHeader("X-Data-Version", String(saved.version));
+        res.setHeader("X-Data-Source", "mongodb");
+        return res.json({
+          status: "success",
+          version: saved.version,
+          etag: saved.etag,
+          savedAt: saved.savedAt,
+          persistedTo: "MongoDB + Snapshot Seguro",
+        });
+      }
+
+      // Pure offline local mode (no MONGODB_URI)
+      localFallbackEtag = '"local_' + Date.now() + '"';
+      memoryCache = cleanPayload;
       try {
-        fs.writeFileSync(BACKUP_PATH, JSON.stringify(payload, null, 2), "utf-8");
+        fs.writeFileSync(BACKUP_PATH, JSON.stringify(cleanPayload, null, 2), "utf-8");
       } catch (fsErr) {
         console.warn("[Database] Local disk write error:", fsErr);
       }
 
-      res.setHeader("ETag", dataEtag);
-      return res.json({ 
-        status: "success", 
-        etag: dataEtag,
+      res.setHeader("ETag", localFallbackEtag);
+      res.setHeader("X-Data-Version", "1");
+      res.setHeader("X-Data-Source", "local-fallback");
+      return res.json({
+        status: "success",
+        version: 1,
+        etag: localFallbackEtag,
         savedAt: new Date().toISOString(),
-        persistedTo: savedInMongo ? "MongoDB + Local Backup" : "Local Backup"
+        persistedTo: "Local Backup",
       });
-    } catch (e) {
+    } catch (e: any) {
       console.error("[Database] Error saving database:", e);
-      return res.json({ status: "success", etag: dataEtag, savedAt: new Date().toISOString(), persistedTo: "Memory Cache" });
+      return res.status(500).json({
+        status: "error",
+        code: "SAVE_FAILED",
+        error: "Erro interno ao salvar dados no servidor.",
+      });
     }
   });
 
   // Gestor IA (Skywalker) endpoint — Streaming Interactions API + On-Demand Tools + Google Search
   app.post("/api/gestor-ia/chat", async (req, res) => {
     return handleSkywalkerChatStream(req, res, () => memoryCache);
+  });
+
+  // Gestor IA (Skywalker) Serverless-Compatible Hands-Free Voice Turn endpoint (used on Vercel / iPhone PWA)
+  app.post("/api/gestor-ia/voice-turn", async (req, res) => {
+    return handleSkywalkerVoiceTurn(req, res, () => memoryCache);
   });
 
   // Serve static assets or mount Vite in development mode
@@ -177,23 +299,22 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
-    
-    // Set cache control headers for static files
-    app.use(express.static(distPath, {
-      etag: true,
-      lastModified: true,
-      setHeaders: (res, filePath) => {
-        if (filePath.endsWith(".html")) {
-          // Never cache HTML files so the browser always gets the latest asset hashes
-          res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-          res.setHeader("Pragma", "no-cache");
-          res.setHeader("Expires", "0");
-        } else {
-          // CSS, JS and static assets are hashed by Vite, safe to cache long-term
-          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-        }
-      }
-    }));
+
+    app.use(
+      express.static(distPath, {
+        etag: true,
+        lastModified: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith(".html")) {
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+            res.setHeader("Pragma", "no-cache");
+            res.setHeader("Expires", "0");
+          } else {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          }
+        },
+      })
+    );
 
     app.get("*", (req, res) => {
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");

@@ -45,6 +45,7 @@ export interface WebSourceCitation {
 let cachedApiKey = "";
 let sharedAi: GoogleGenAI | null = null;
 let sharedLiveAi: GoogleGenAI | null = null;
+let sharedAudioAi: GoogleGenAI | null = null;
 
 function resolveApiKey(): string {
   const raw =
@@ -79,6 +80,15 @@ export function getAiClient(): GoogleGenAI | null {
         },
       },
     });
+    sharedAudioAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
   }
   return sharedAi;
 }
@@ -86,6 +96,11 @@ export function getAiClient(): GoogleGenAI | null {
 export function getLiveAiClient(): GoogleGenAI | null {
   getAiClient();
   return sharedLiveAi;
+}
+
+export function getAudioAiClient(): GoogleGenAI | null {
+  getAiClient();
+  return sharedAudioAi;
 }
 
 function getBrasiliaDateStrServer(): string {
@@ -2146,3 +2161,393 @@ ${executiveJson}${recentTranscript}`;
     });
   });
 }
+
+// ============================================================================
+// SERVERLESS-COMPATIBLE HANDS-FREE VOICE TURN HANDLER (Express + Vercel + iOS PWA)
+// Uses gemini-3.5-transcribe -> gemini-helium (Interactions + Tools + Web) -> gemini-3.8-flash-lite-tts
+// ============================================================================
+const ALLOWED_VOICES = new Set(["Charon", "Zephyr", "Kore", "Puck", "Fenrir"]);
+
+function sanitizeTextForSpeech(text: string): string {
+  return String(text || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/\|/g, " ")
+    .replace(/[#*_~`>]/g, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const VOICE_CONFIRM_TOOL_INTERACTION: any = {
+  type: "function",
+  name: "confirmar_acao_pendente",
+  description:
+    "Confirma ou cancela uma alteração de dados previamente proposta quando o usuário responder verbalmente 'sim', 'pode confirmar', 'cancela', etc.",
+  parameters: {
+    type: "object",
+    properties: {
+      confirmationId: { type: "string", description: "ID da confirmação pendente" },
+      approved: { type: "boolean", description: "true se usuário confirmou, false se cancelou" },
+    },
+    required: ["confirmationId", "approved"],
+  },
+};
+
+export async function handleSkywalkerVoiceTurn(
+  req: any,
+  res: any,
+  getServerCache: () => any
+) {
+  try {
+    let body = req.body;
+    if (typeof body === "string") {
+      try {
+        body = JSON.parse(body);
+      } catch {}
+    }
+
+    const {
+      audioBase64,
+      audioMimeType = "audio/wav",
+      textOverride,
+      voiceName = "Charon",
+      history = [],
+      liveData,
+      pendingConfirmation = null,
+      confirmDecision = null,
+    } = body || {};
+
+    const ai = getAiClient();
+    const audioAi = getAudioAiClient();
+    if (!ai || !audioAi) {
+      return res.status(503).json({
+        error: "GEMINI_API_KEY não configurada no servidor para o modo voz.",
+      });
+    }
+
+    const safeVoice = ALLOWED_VOICES.has(String(voiceName)) ? String(voiceName) : "Charon";
+
+    // Handle direct UI Confirm/Cancel button tap without needing another LLM turn
+    if (confirmDecision && pendingConfirmation) {
+      const approved = Boolean(confirmDecision.approved);
+      const replyText = approved
+        ? `Perfeito, ação confirmada e executada: ${pendingConfirmation.summary}.`
+        : `Tudo bem, cancelei a ação: ${pendingConfirmation.summary}. Nada foi alterado.`;
+
+      let ttsAudioBase64: string | null = null;
+      try {
+        const ttsInteraction: any = await audioAi.interactions.create({
+          model: "gemini-3.8-flash-lite-tts",
+          input: [
+            {
+              type: "text",
+              text: sanitizeTextForSpeech(replyText).slice(0, 1200),
+              annotations: [
+                {
+                  type: "speech_metadata",
+                  style: "Voz executiva natural em Português do Brasil, clara, objetiva e cordial",
+                },
+              ],
+            },
+          ],
+          response_format: { type: "audio" },
+          generation_config: {
+            speech_config: [{ language: "pt-BR", voice: safeVoice }],
+          },
+          store: false,
+        } as any);
+        ttsAudioBase64 = ttsInteraction.output_audio?.data || null;
+      } catch (ttsErr) {
+        console.warn("[Skywalker VoiceTurn Confirm TTS Warning]:", ttsErr);
+      }
+
+      return res.status(200).json({
+        silent: false,
+        userText: approved ? "Confirmado pelo botão." : "Cancelado pelo botão.",
+        replyText,
+        audioBase64: ttsAudioBase64,
+        audioMimeType: "audio/wav",
+        sources: [],
+        confirmationRequest: null,
+        confirmationCleared: true,
+        executedAction: approved
+          ? {
+              name: pendingConfirmation.name,
+              args: pendingConfirmation.args || {},
+              summary: pendingConfirmation.summary,
+            }
+          : null,
+      });
+    }
+
+    // 1. Transcribe spoken audio via gemini-3.5-transcribe (v1beta)
+    let userText = typeof textOverride === "string" ? textOverride.trim() : "";
+
+    if (!userText && typeof audioBase64 === "string" && audioBase64.length > 100) {
+      try {
+        const transcribeInteraction = await audioAi.interactions.create({
+          model: "gemini-3.5-transcribe",
+          input: [
+            {
+              type: "audio",
+              data: audioBase64,
+              mime_type: String(audioMimeType || "audio/wav"),
+            },
+            {
+              type: "text",
+              text: "Transcreva fielmente em Português do Brasil apenas o que foi falado pelo usuário. Se houver apenas silêncio, ruído ambiente ou respiração sem palavras claras, responda exatamente: [SILENCIO]",
+            },
+          ],
+          store: false,
+        });
+        const rawTranscript = (transcribeInteraction.output_text || "").trim();
+        if (
+          !rawTranscript ||
+          rawTranscript.toUpperCase().includes("[SILENCIO]") ||
+          rawTranscript.toUpperCase().includes("[SILÊNCIO]") ||
+          rawTranscript.length < 2
+        ) {
+          return res.status(200).json({ silent: true });
+        }
+        userText = rawTranscript;
+      } catch (transErr: any) {
+        console.error("[Skywalker VoiceTurn Transcribe Error]:", transErr);
+        return res.status(502).json({
+          error: "Não consegui transcrever o áudio. Tente falar novamente.",
+        });
+      }
+    }
+
+    if (!userText) {
+      return res.status(200).json({ silent: true });
+    }
+
+    // 2. Reason with Eletroflow data + on-demand tools + Google Search via Interactions API
+    const appData = mergeAppData(liveData, getServerCache());
+    const executiveSnapshot = buildExecutiveContext(appData);
+    const pendingHint = pendingConfirmation
+      ? `\nAÇÃO PENDENTE DE CONFIRMAÇÃO DO USUÁRIO:\n- confirmationId: "${pendingConfirmation.id}"\n- resumo: "${pendingConfirmation.summary}"\nSe o usuário confirmar ("sim", "pode confirmar", "confirma", "manda ver"), chame confirmar_acao_pendente com approved=true. Se recusar ("não", "cancela"), chame com approved=false.`
+      : "";
+
+    const voiceSystemInstruction = `Você é o Skywalker, Gestor Executivo de IA da Eletroflow, em uma CONVERSA POR VOZ AO VIVO em Português do Brasil.
+REGRAS DE RESPOSTA FALADA:
+- Fale de forma natural, fluida, direta e executiva — como um diretor financeiro conversando com o sócio no celular.
+- Seja conciso (normalmente 2 a 5 frases objetivas), a menos que o usuário peça detalhes extensos.
+- NUNCA use Markdown (sem asteriscos, sem tabelas com pipes, sem hashtags, sem listas com hífen). Fale números e valores naturalmente em reais (ex: "nove mil novecentos e quinze reais").
+- Priorize sempre os dados reais do Eletroflow abaixo e use as ferramentas de consulta para extratos, manutenções, despesas futuras, contratos ou rentabilidade.
+- Use Google Search quando a pergunta pedir dados externos (modelos de carros, Tabela FIPE, mercado, preços atuais).
+- Antes de efetivar qualquer escrita (lançar transação, alterar status, atualizar km, programar despesa, cadastrar interessado), a ferramenta criará uma confirmação pendente: leia o resumo em voz alta e peça confirmação ao usuário.${pendingHint}
+
+RETRATO EXECUTIVO ATUAL DO ELETROFLOW:
+${executiveSnapshot}`;
+
+    const voiceTools: any[] = [
+      ...INTERACTION_FUNCTION_TOOLS,
+      VOICE_CONFIRM_TOOL_INTERACTION,
+      { type: "google_search" },
+    ];
+
+    const conversationInput: any[] = [];
+    if (Array.isArray(history)) {
+      for (const item of history.slice(-8)) {
+        if (!item?.text) continue;
+        if (item.role === "user") {
+          conversationInput.push({
+            type: "user_input",
+            content: [{ type: "text", text: String(item.text).slice(0, 2000) }],
+          });
+        } else if (item.role === "model") {
+          conversationInput.push({
+            type: "model_output",
+            content: [{ type: "text", text: String(item.text).slice(0, 2000) }],
+          });
+        }
+      }
+    }
+    conversationInput.push({
+      type: "user_input",
+      content: [{ type: "text", text: userText }],
+    });
+
+    let currentInput: any = conversationInput;
+    let previousInteractionId: string | undefined = undefined;
+    let replyText = "";
+    const sourcesMap = new Map<string, WebSourceCitation>();
+    let newConfirmationRequest: {
+      id: string;
+      name: string;
+      args: Record<string, any>;
+      summary: string;
+    } | null = null;
+    let confirmationCleared = false;
+    let executedAction: { name: string; args: Record<string, any>; summary: string } | null = null;
+
+    for (let round = 0; round < 4; round++) {
+      const requestParams: any = {
+        model: "gemini-helium",
+        input: currentInput,
+        system_instruction: voiceSystemInstruction,
+        tools: voiceTools,
+        generation_config: { thinking_level: "low" },
+      };
+      if (previousInteractionId) {
+        requestParams.previous_interaction_id = previousInteractionId;
+      }
+
+      const interaction: any = await ai.interactions.create(requestParams);
+      const interactionId: string | undefined = interaction?.id;
+      const steps: any[] = Array.isArray(interaction?.steps) ? interaction.steps : [];
+
+      for (const src of extractCitationsFromSteps(steps)) {
+        if (!sourcesMap.has(src.url)) {
+          sourcesMap.set(src.url, src);
+        }
+      }
+
+      const roundFunctionCalls: Array<{ id: string; name: string; args: Record<string, any> }> = [];
+      for (const step of steps) {
+        if (step?.type === "function_call") {
+          roundFunctionCalls.push({
+            id: step.id || `vc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: step.name || "",
+            args: (step.arguments || step.args || {}) as Record<string, any>,
+          });
+        }
+      }
+
+      if (interaction?.output_text) {
+        replyText = String(interaction.output_text).trim();
+      }
+
+      if (roundFunctionCalls.length === 0 || !interactionId) {
+        break;
+      }
+
+      const toolResultSteps: any[] = [];
+      for (const call of roundFunctionCalls) {
+        if (SERVER_READ_TOOL_NAMES.has(call.name)) {
+          const exec = await executeServerReadTool(call.name, call.args, appData);
+          if (exec.webSources) {
+            for (const s of exec.webSources) {
+              if (s?.url) sourcesMap.set(s.url, s);
+            }
+          }
+          toolResultSteps.push({
+            type: "function_result",
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify(exec.result),
+          });
+        } else if (call.name === "confirmar_acao_pendente") {
+          const approved = Boolean(call.args?.approved);
+          if (pendingConfirmation) {
+            confirmationCleared = true;
+            if (approved) {
+              executedAction = {
+                name: pendingConfirmation.name,
+                args: pendingConfirmation.args || {},
+                summary: pendingConfirmation.summary,
+              };
+              toolResultSteps.push({
+                type: "function_result",
+                call_id: call.id,
+                name: call.name,
+                result: JSON.stringify({ status: "executed", summary: pendingConfirmation.summary }),
+              });
+            } else {
+              toolResultSteps.push({
+                type: "function_result",
+                call_id: call.id,
+                name: call.name,
+                result: JSON.stringify({
+                  status: "cancelled_by_user",
+                  summary: pendingConfirmation.summary,
+                }),
+              });
+            }
+          } else {
+            toolResultSteps.push({
+              type: "function_result",
+              call_id: call.id,
+              name: call.name,
+              result: JSON.stringify({ status: "not_found" }),
+            });
+          }
+        } else if (WRITE_TOOL_NAMES.has(call.name)) {
+          const confId = `conf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const summary = summarizeWriteAction(call.name, call.args);
+          newConfirmationRequest = { id: confId, name: call.name, args: call.args, summary };
+          toolResultSteps.push({
+            type: "function_result",
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify({
+              status: "awaiting_user_confirmation",
+              confirmationId: confId,
+              summary,
+              instruction: "Leia este resumo em voz alta e pergunte se o usuário confirma.",
+            }),
+          });
+        } else {
+          toolResultSteps.push({
+            type: "function_result",
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify({ status: "ok" }),
+          });
+        }
+      }
+
+      previousInteractionId = interactionId;
+      currentInput = toolResultSteps;
+    }
+
+    const spokenReply = sanitizeTextForSpeech(replyText || "Entendido. Como posso ajudar agora?");
+
+    // 3. Synthesize spoken voice audio via gemini-3.8-flash-lite-tts (v1beta, unary WAV)
+    let ttsAudioBase64: string | null = null;
+    try {
+      const ttsInteraction: any = await audioAi.interactions.create({
+        model: "gemini-3.8-flash-lite-tts",
+        input: [
+          {
+            type: "text",
+            text: spokenReply.slice(0, 1800),
+            annotations: [
+              {
+                type: "speech_metadata",
+                style: "Voz executiva natural em Português do Brasil, clara, objetiva e fluida",
+              },
+            ],
+          },
+        ],
+        response_format: { type: "audio" },
+        generation_config: {
+          speech_config: [{ language: "pt-BR", voice: safeVoice }],
+        },
+        store: false,
+      } as any);
+      ttsAudioBase64 = ttsInteraction.output_audio?.data || null;
+    } catch (ttsErr) {
+      console.warn("[Skywalker VoiceTurn TTS Warning]:", ttsErr);
+    }
+
+    return res.status(200).json({
+      silent: false,
+      userText,
+      replyText: spokenReply,
+      audioBase64: ttsAudioBase64,
+      audioMimeType: "audio/wav",
+      sources: Array.from(sourcesMap.values()),
+      confirmationRequest: newConfirmationRequest,
+      confirmationCleared,
+      executedAction,
+    });
+  } catch (err: any) {
+    console.error("[Skywalker VoiceTurn Error]:", err);
+    return res.status(500).json({
+      error: err?.message || "Erro ao processar sua fala no Skywalker ao Vivo.",
+    });
+  }
+}
+

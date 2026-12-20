@@ -219,13 +219,149 @@ export default function App() {
   const isSavingRef = useRef(false);
   const lastMutationTimeRef = useRef<number>(0);
   const lastEtagRef = useRef<string | null>(null);
+  const lastVersionRef = useRef<number | null>(null);
+  const hydratedFromServerRef = useRef<boolean>(false);
+  const dbReadOnlyRef = useRef<boolean>(false);
+  const [dbReadOnly, setDbReadOnly] = useState(false);
+  const isRescueMode =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('resgate') === '1';
+  const [rescueRestoreConfirm, setRescueRestoreConfirm] = useState(false);
+
+  // Latest state refs so async handlers never send stale closures to /api/save-data
+  const vehiclesRef = useRef(vehicles);
+  const rentalsRef = useRef(rentals);
+  const transactionsRef = useRef(transactions);
+  const futureExpensesRef = useRef(futureExpenses);
+  const usersRef = useRef(users);
+  const accessLogsRef = useRef(accessLogs);
+  const interestedLeadsRef = useRef(interestedLeads);
+  const currentUserRef = useRef(currentUser);
+
+  vehiclesRef.current = vehicles;
+  rentalsRef.current = rentals;
+  transactionsRef.current = transactions;
+  futureExpensesRef.current = futureExpenses;
+  usersRef.current = users;
+  accessLogsRef.current = accessLogs;
+  interestedLeadsRef.current = interestedLeads;
+  currentUserRef.current = currentUser;
+
+  const applyServerSnapshotToState = (serverBackup: any) => {
+    const sVehicles = serverBackup.vehicles || [];
+    const sRentals = serverBackup.rentals || [];
+    const sTransactions = deduplicateTransactions(serverBackup.transactions || []);
+    const sFuture = serverBackup.futureExpenses || [];
+    const sUsers = serverBackup.users || [];
+    const sAccessLogs = serverBackup.accessLogs || [];
+    const sLeads = serverBackup.interestedLeads || [];
+    const normalizedVehicles = normalizeVehicleStatuses(sVehicles, sRentals);
+
+    setVehicles(prev => {
+      if (JSON.stringify(prev) !== JSON.stringify(normalizedVehicles)) {
+        localStorage.setItem('loca_vehicles', JSON.stringify(normalizedVehicles));
+        return normalizedVehicles;
+      }
+      return prev;
+    });
+    setRentals(prev => {
+      if (JSON.stringify(prev) !== JSON.stringify(sRentals)) {
+        localStorage.setItem('loca_rentals', JSON.stringify(sRentals));
+        return sRentals;
+      }
+      return prev;
+    });
+    setTransactions(prev => {
+      if (JSON.stringify(prev) !== JSON.stringify(sTransactions)) {
+        localStorage.setItem('loca_transactions', JSON.stringify(sTransactions));
+        return sTransactions;
+      }
+      return prev;
+    });
+    setFutureExpenses(prev => {
+      if (JSON.stringify(prev) !== JSON.stringify(sFuture)) {
+        localStorage.setItem('loca_future_expenses', JSON.stringify(sFuture));
+        return sFuture;
+      }
+      return prev;
+    });
+    setUsers(prev => {
+      if (JSON.stringify(prev) !== JSON.stringify(sUsers)) {
+        localStorage.setItem('loca_users', JSON.stringify(sUsers));
+        return sUsers;
+      }
+      return prev;
+    });
+    setAccessLogs(prev => {
+      if (JSON.stringify(prev) !== JSON.stringify(sAccessLogs)) {
+        localStorage.setItem('loca_access_logs', JSON.stringify(sAccessLogs));
+        return sAccessLogs;
+      }
+      return prev;
+    });
+    setInterestedLeads(prev => {
+      if (JSON.stringify(prev) !== JSON.stringify(sLeads)) {
+        localStorage.setItem('loca_interested_leads', JSON.stringify(sLeads));
+        return sLeads;
+      }
+      return prev;
+    });
+
+    const backupObj = {
+      vehicles: normalizedVehicles,
+      rentals: sRentals,
+      transactions: sTransactions,
+      futureExpenses: sFuture,
+      users: sUsers,
+      accessLogs: sAccessLogs,
+      interestedLeads: sLeads,
+    };
+    localStorage.setItem('loca_db_safety_backup', JSON.stringify(backupObj));
+  };
+
+  const forceReloadFromServer = async (notifyOnSuccess = false): Promise<boolean> => {
+    try {
+      const response = await fetch('/api/load-data', { cache: 'no-store' });
+      const dataSource = response.headers.get('X-Data-Source');
+      if (response.status === 503 || dataSource === 'db-unavailable') {
+        dbReadOnlyRef.current = true;
+        setDbReadOnly(true);
+        return false;
+      }
+      if (!response.ok) return false;
+
+      const newEtag = response.headers.get('ETag');
+      if (newEtag) lastEtagRef.current = newEtag;
+      const versionHeader = response.headers.get('X-Data-Version');
+      if (versionHeader !== null && Number.isFinite(Number(versionHeader))) {
+        lastVersionRef.current = Number(versionHeader);
+      }
+
+      const serverBackup = await response.json();
+      if (serverBackup && Array.isArray(serverBackup.vehicles) && serverBackup.vehicles.length > 0) {
+        applyServerSnapshotToState(serverBackup);
+        hydratedFromServerRef.current = true;
+        dbReadOnlyRef.current = false;
+        setDbReadOnly(false);
+        if (notifyOnSuccess) {
+          showNotification('✓ Dados sincronizados com o servidor MongoDB!', 'success');
+        }
+        return true;
+      }
+      return false;
+    } catch (e) {
+      console.warn('[Sync] Failed to reload from server:', e);
+      return false;
+    }
+  };
 
   // Automatic background synchronization
   useEffect(() => {
+    if (isRescueMode) return;
     let intervalId: any;
 
     const performPoll = async () => {
-      if (isSavingRef.current || document.visibilityState !== 'visible') return;
+      if (isSavingRef.current || document.visibilityState !== 'visible' || isRescueMode) return;
       const pollStartTime = Date.now();
       try {
         const response = await fetch('/api/load-data', {
@@ -234,6 +370,17 @@ export default function App() {
 
         // 304 Not Modified -> server data has not changed since last check
         if (response.status === 304) {
+          if (dbReadOnlyRef.current) {
+            dbReadOnlyRef.current = false;
+            setDbReadOnly(false);
+          }
+          return;
+        }
+
+        const dataSource = response.headers.get('X-Data-Source');
+        if (response.status === 503 || dataSource === 'db-unavailable') {
+          dbReadOnlyRef.current = true;
+          setDbReadOnly(true);
           return;
         }
 
@@ -242,6 +389,10 @@ export default function App() {
           if (newEtag) {
             lastEtagRef.current = newEtag;
           }
+          const versionHeader = response.headers.get('X-Data-Version');
+          if (versionHeader !== null && Number.isFinite(Number(versionHeader))) {
+            lastVersionRef.current = Number(versionHeader);
+          }
 
           const serverBackup = await response.json();
           if (pollStartTime < lastMutationTimeRef.current || isSavingRef.current) {
@@ -249,6 +400,9 @@ export default function App() {
             return;
           }
           if (serverBackup && serverBackup.vehicles && serverBackup.vehicles.length > 0) {
+            hydratedFromServerRef.current = true;
+            dbReadOnlyRef.current = false;
+            setDbReadOnly(false);
             const sVehicles = serverBackup.vehicles;
             const sRentals = serverBackup.rentals || [];
             const sTransactions = serverBackup.transactions || [];
@@ -359,14 +513,12 @@ export default function App() {
     };
   }, []);
 
-  // Regra de Integridade Contratual Automática:
-  // Se qualquer veículo possui contrato ativo vigente e está marcado como 'available', corrige para 'rented'
+  // Regra de Integridade Contratual Automática (somente em memória — nunca dispara gravação cega no MongoDB)
   useEffect(() => {
     const normalized = normalizeVehicleStatuses(vehicles, rentals);
     if (JSON.stringify(normalized) !== JSON.stringify(vehicles)) {
       setVehicles(normalized);
       localStorage.setItem('loca_vehicles', JSON.stringify(normalized));
-      persistToBackend(normalized, rentals, transactions, futureExpenses, users);
     }
   }, [rentals, vehicles]);
 
@@ -408,37 +560,13 @@ export default function App() {
         setPullDistance(60); // lock at spinner position
 
         try {
-          const response = await fetch('/api/load-data');
-          if (response.ok) {
-            const serverBackup = await response.json();
-            if (serverBackup && serverBackup.vehicles && serverBackup.vehicles.length > 0) {
-              setVehicles(serverBackup.vehicles);
-              setRentals(serverBackup.rentals || []);
-              setTransactions(serverBackup.transactions || []);
-              setFutureExpenses(serverBackup.futureExpenses || []);
-              setUsers(serverBackup.users || []);
-              setAccessLogs(serverBackup.accessLogs || []);
-
-              localStorage.setItem('loca_vehicles', JSON.stringify(serverBackup.vehicles));
-              localStorage.setItem('loca_rentals', JSON.stringify(serverBackup.rentals || []));
-              localStorage.setItem('loca_transactions', JSON.stringify(serverBackup.transactions || []));
-              localStorage.setItem('loca_future_expenses', JSON.stringify(serverBackup.futureExpenses || []));
-              localStorage.setItem('loca_users', JSON.stringify(serverBackup.users || []));
-              localStorage.setItem('loca_access_logs', JSON.stringify(serverBackup.accessLogs || []));
-
-              const backupObj = {
-                vehicles: serverBackup.vehicles,
-                rentals: serverBackup.rentals || [],
-                transactions: serverBackup.transactions || [],
-                futureExpenses: serverBackup.futureExpenses || [],
-                users: serverBackup.users || [],
-                accessLogs: serverBackup.accessLogs || []
-              };
-              localStorage.setItem('loca_db_safety_backup', JSON.stringify(backupObj));
-            }
+          const ok = await forceReloadFromServer(false);
+          if (ok) {
+            setRefreshSuccess(true);
+            showNotification('✓ Base atualizada com sucesso!', 'success');
+          } else {
+            showNotification('Banco de dados temporariamente indisponível.', 'error');
           }
-          setRefreshSuccess(true);
-          showNotification('✓ Base atualizada com sucesso!', 'success');
           await new Promise(resolve => setTimeout(resolve, 800));
         } catch (err) {
           console.error("Failed to refresh:", err);
@@ -531,50 +659,108 @@ export default function App() {
     uList?: AppUser[],
     aLogs?: AccessLog[],
     leadsList?: InterestedLead[],
-    isManualClick = false
+    isManualClick = false,
+    options?: { forceReplace?: boolean; reason?: string }
   ) => {
+    const forceReplace = options?.forceReplace === true;
+
+    // Never push local cache / unhydrated state to MongoDB when DB is in read-only protection mode
+    if (!forceReplace && (!hydratedFromServerRef.current || dbReadOnlyRef.current)) {
+      console.warn('[Database] Save blocked: app is in read-only protection mode or not hydrated from server.');
+      if (isManualClick) {
+        showNotification('Banco de dados indisponível ou não sincronizado. Reconecte antes de salvar.', 'error');
+      }
+      return;
+    }
+
     isSavingRef.current = true;
     lastMutationTimeRef.current = Date.now();
     try {
-      const activeUsers = uList || users;
-      const activeLogs = aLogs || accessLogs;
-      const activeLeads = leadsList || interestedLeads;
-      
+      const activeUsers = uList ?? usersRef.current;
+      const activeLogs = aLogs ?? accessLogsRef.current;
+      const activeLeads = leadsList ?? interestedLeadsRef.current;
+      const normalizedVehicles = normalizeVehicleStatuses(vList, rList);
+
       // Keep localStorage in key-value sync
       localStorage.setItem('loca_access_logs', JSON.stringify(activeLogs));
       localStorage.setItem('loca_interested_leads', JSON.stringify(activeLeads));
-      
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (lastVersionRef.current !== null) {
+        headers['x-base-version'] = String(lastVersionRef.current);
+      }
+      if (currentUserRef.current?.email) {
+        headers['x-user-email'] = currentUserRef.current.email;
+      }
+
       const response = await fetch('/api/save-data', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          vehicles: vList, 
-          rentals: rList, 
-          transactions: tList, 
+        headers,
+        body: JSON.stringify({
+          vehicles: normalizedVehicles,
+          rentals: rList,
+          transactions: tList,
           futureExpenses: fList,
           users: activeUsers,
           accessLogs: activeLogs,
-          interestedLeads: activeLeads
-        })
+          interestedLeads: activeLeads,
+          _meta: {
+            baseVersion: lastVersionRef.current,
+            forceReplace,
+            reason: options?.reason || (isManualClick ? 'manual-save' : 'app-mutation'),
+          },
+        }),
       });
+
+      if (response.status === 409) {
+        const conflictData = await response.json().catch(() => ({}));
+        console.warn('[Database] Save rejected by server protection (409):', conflictData);
+        await forceReloadFromServer(false);
+        showNotification(
+          conflictData?.error ||
+            'Dados mais recentes foram detectados no servidor. Base recarregada para evitar sobrescrita.',
+          'error'
+        );
+        return;
+      }
+
+      if (response.status === 503) {
+        dbReadOnlyRef.current = true;
+        setDbReadOnly(true);
+        showNotification('Banco MongoDB indisponível no momento. Alteração não gravada para proteger seus dados.', 'error');
+        return;
+      }
+
       if (response.ok) {
-        const newEtag = response.headers.get('ETag');
+        const resJson = await response.json().catch(() => ({}));
+        const newEtag = response.headers.get('ETag') || resJson?.etag;
         if (newEtag) {
           lastEtagRef.current = newEtag;
-        } else {
-          try {
-            const resJson = await response.clone().json();
-            if (resJson.etag) lastEtagRef.current = resJson.etag;
-          } catch (e) {}
         }
+        const versionHeader = response.headers.get('X-Data-Version');
+        if (versionHeader !== null && Number.isFinite(Number(versionHeader))) {
+          lastVersionRef.current = Number(versionHeader);
+        } else if (typeof resJson?.version === 'number') {
+          lastVersionRef.current = resJson.version;
+        }
+        hydratedFromServerRef.current = true;
+        dbReadOnlyRef.current = false;
+        setDbReadOnly(false);
+
         if (isManualClick) {
-          showNotification('✓ Todos os dados foram salvos com sucesso no disco rígido do servidor!', 'success');
+          showNotification('✓ Todos os dados foram salvos com segurança no MongoDB + Snapshot!', 'success');
         }
+      } else {
+        const errJson = await response.json().catch(() => ({}));
+        showNotification(errJson?.error || 'Não foi possível salvar no servidor.', 'error');
       }
       // Always refresh database connectivity telemetry status after writing
       checkDbStatus();
     } catch (e) {
-      console.warn('Backend save failed, relying on localStorage:', e);
+      console.warn('Backend save failed:', e);
+      showNotification('Falha de rede ao salvar no servidor. Verifique sua conexão.', 'error');
       checkDbStatus();
     } finally {
       isSavingRef.current = false;
@@ -594,6 +780,8 @@ export default function App() {
       let parsedAccessLogs: AccessLog[] = [];
       let parsedLeads: InterestedLead[] = [];
       let hasChanges = false;
+      let canAutoRealize = false;
+      let serverUnavailable = false;
 
       try {
         // Load session
@@ -604,48 +792,68 @@ export default function App() {
           } catch (e) {}
         }
 
-        // 1. Try server filesystem backup first - 100% immune to browser context clears
-        try {
-          const response = await fetch('/api/load-data');
-          if (response.ok) {
+        // 1. Load authoritative data from MongoDB via /api/load-data
+        let loadedFromLiveMongo = false;
+        let parsedSessionUser: AppUser | null = null;
+        if (storedSession) {
+          try {
+            parsedSessionUser = JSON.parse(storedSession);
+          } catch (e) {}
+        }
+
+        if (isRescueMode) {
+          // Rescue Mode: NEVER fetch from server and NEVER overwrite localStorage!
+          serverUnavailable = true;
+          dbReadOnlyRef.current = true;
+          setDbReadOnly(true);
+          console.log('[Rescue Mode] Skipping server fetch — reading untouched localStorage only.');
+        } else {
+          try {
+            const response = await fetch('/api/load-data', { cache: 'no-store' });
+            const dataSource = response.headers.get('X-Data-Source');
+
+            if (response.status === 503 || dataSource === 'db-unavailable') {
+              serverUnavailable = true;
+              dbReadOnlyRef.current = true;
+              setDbReadOnly(true);
+              console.warn('[Database] MongoDB temporarily unavailable. Entering read-only protection mode.');
+            } else if (response.ok) {
             const initialEtag = response.headers.get('ETag');
             if (initialEtag) {
               lastEtagRef.current = initialEtag;
             }
+            const versionHeader = response.headers.get('X-Data-Version');
+            if (versionHeader !== null && Number.isFinite(Number(versionHeader))) {
+              lastVersionRef.current = Number(versionHeader);
+            }
             const serverBackup = await response.json();
             if (serverBackup && serverBackup.vehicles && serverBackup.vehicles.length > 0) {
-              parsedVehicles = serverBackup.vehicles || [];
+              parsedVehicles = normalizeVehicleStatuses(serverBackup.vehicles || [], serverBackup.rentals || []);
               parsedRentals = serverBackup.rentals || [];
               parsedTransactions = serverBackup.transactions || [];
               parsedFuture = serverBackup.futureExpenses || [];
               parsedUsers = serverBackup.users || [];
               parsedAccessLogs = serverBackup.accessLogs || [];
               parsedLeads = serverBackup.interestedLeads || [];
-              console.log("Hydrated successfully from server persistent disk backup!");
-
-              // Safety Merge: If localStorage has transactions not yet present in server, preserve them!
-              const storedLocalTx = localStorage.getItem('loca_transactions');
-              if (storedLocalTx) {
-                try {
-                  const localList = JSON.parse(storedLocalTx);
-                  if (Array.isArray(localList) && localList.length > 0) {
-                    const serverTxIds = new Set(parsedTransactions.map(t => t.id));
-                    const unpersisted = localList.filter(t => t && t.id && !serverTxIds.has(t.id));
-                    if (unpersisted.length > 0) {
-                      console.log(`[Safety Merge] Recovered ${unpersisted.length} local transactions not found on server!`);
-                      parsedTransactions = [...parsedTransactions, ...unpersisted];
-                      hasChanges = true;
-                    }
-                  }
-                } catch (e) {}
-              }
+              loadedFromLiveMongo = dataSource === 'mongodb';
+              hydratedFromServerRef.current = dataSource === 'mongodb' || dataSource === 'local-fallback';
+              dbReadOnlyRef.current = false;
+              setDbReadOnly(false);
+              console.log(`[Database] Hydrated from authoritative server (${dataSource || 'server'}).`);
+            } else if (serverBackup?.status === 'empty') {
+              // Truly empty brand-new database
+              hydratedFromServerRef.current = dataSource === 'mongodb' || dataSource === 'local-fallback';
             }
           }
-        } catch (e) {
-          console.warn("Server backup load failed or unavailable:", e);
+          } catch (e) {
+            serverUnavailable = true;
+            dbReadOnlyRef.current = true;
+            setDbReadOnly(true);
+            console.warn("Server backup load failed or unavailable:", e);
+          }
         }
 
-        // 2. Fall back to standard local storage if server disk is empty
+        // 2. Fall back to standard local storage ONLY for read-only display if server was unavailable or empty
         if (parsedVehicles.length === 0) {
           const storedVehicles = localStorage.getItem('loca_vehicles');
           const storedRentals = localStorage.getItem('loca_rentals');
@@ -768,14 +976,21 @@ export default function App() {
           } catch (e) {}
         }
 
-        // Auto-realize future installments if their due date is reached or passed (strictly idempotent)
+        // Auto-realize future installments ONLY when hydrated from live MongoDB AND an authenticated non-socio user is active!
+        // Never mutate MongoDB from an unauthenticated login screen, preview iframe, or fallback cache.
+        canAutoRealize =
+          loadedFromLiveMongo &&
+          !serverUnavailable &&
+          !!parsedSessionUser &&
+          parsedSessionUser.role !== 'socio';
+
         const todayStr = getBrasiliaDateStr();
         const autoTransactions: Transaction[] = [];
 
         // Pre-deduplicate incoming parsedTransactions to eliminate any historic duplicate auto-realized or repeated entries
         parsedTransactions = deduplicateTransactions(parsedTransactions);
 
-        const processedFuture = (parsedFuture || []).map(expense => {
+        const processedFuture = canAutoRealize ? (parsedFuture || []).map(expense => {
           if (!expense) return expense;
           let expenseChanged = false;
           const installments = expense.installments || [];
@@ -839,9 +1054,9 @@ export default function App() {
             return { ...expense, installments: updatedInstallments };
           }
           return expense;
-        });
+        }) : (parsedFuture || []);
 
-        if (hasChanges) {
+        if (canAutoRealize && hasChanges) {
           parsedFuture = processedFuture;
           parsedTransactions = deduplicateTransactions([...parsedTransactions, ...autoTransactions]);
           if (autoTransactions.length > 0) {
@@ -918,30 +1133,42 @@ export default function App() {
       setAccessLogs(parsedAccessLogs);
       setInterestedLeads(parsedLeads);
 
-      // Write standard local storage keys to keep things fully synced
-      localStorage.setItem('loca_vehicles', JSON.stringify(parsedVehicles));
-      localStorage.setItem('loca_rentals', JSON.stringify(parsedRentals));
-      localStorage.setItem('loca_transactions', JSON.stringify(parsedTransactions));
-      localStorage.setItem('loca_future_expenses', JSON.stringify(parsedFuture));
-      localStorage.setItem('loca_users', JSON.stringify(parsedUsers));
-      localStorage.setItem('loca_access_logs', JSON.stringify(parsedAccessLogs));
-      localStorage.setItem('loca_interested_leads', JSON.stringify(parsedLeads));
+      // Write standard local storage keys ONLY when hydrated from server (never overwrite local cache while DB is unavailable)
+      if (!serverUnavailable) {
+        localStorage.setItem('loca_vehicles', JSON.stringify(parsedVehicles));
+        localStorage.setItem('loca_rentals', JSON.stringify(parsedRentals));
+        localStorage.setItem('loca_transactions', JSON.stringify(parsedTransactions));
+        localStorage.setItem('loca_future_expenses', JSON.stringify(parsedFuture));
+        localStorage.setItem('loca_users', JSON.stringify(parsedUsers));
+        localStorage.setItem('loca_access_logs', JSON.stringify(parsedAccessLogs));
+        localStorage.setItem('loca_interested_leads', JSON.stringify(parsedLeads));
 
-      const backupObj = { 
-        vehicles: parsedVehicles, 
-        rentals: parsedRentals, 
-        transactions: parsedTransactions, 
-        futureExpenses: parsedFuture, 
-        users: parsedUsers, 
-        accessLogs: parsedAccessLogs,
-        interestedLeads: parsedLeads
-      };
-      localStorage.setItem('loca_db_safety_backup', JSON.stringify(backupObj));
+        const backupObj = { 
+          vehicles: parsedVehicles, 
+          rentals: parsedRentals, 
+          transactions: parsedTransactions, 
+          futureExpenses: parsedFuture, 
+          users: parsedUsers, 
+          accessLogs: parsedAccessLogs,
+          interestedLeads: parsedLeads
+        };
+        localStorage.setItem('loca_db_safety_backup', JSON.stringify(backupObj));
+      }
 
-      // Save changes to backend if auto-realized installments took place
-      if (hasChanges) {
-        console.log("[Database] Automatically realized installments on load. Saving to server database to avoid desync...");
-        persistToBackend(parsedVehicles, parsedRentals, parsedTransactions, parsedFuture, parsedUsers, parsedAccessLogs, parsedLeads);
+      // Save changes to backend ONLY when hydrated from live MongoDB by an authenticated user
+      if (canAutoRealize && hasChanges) {
+        console.log("[Database] Automatically realized installments on authenticated load. Saving with optimistic version lock...");
+        persistToBackend(
+          parsedVehicles,
+          parsedRentals,
+          parsedTransactions,
+          parsedFuture,
+          parsedUsers,
+          parsedAccessLogs,
+          parsedLeads,
+          false,
+          { reason: 'auto-realize-installments' }
+        );
       }
     };
 
@@ -1198,6 +1425,18 @@ export default function App() {
         localStorage.setItem('loca_future_expenses', JSON.stringify(fList));
         localStorage.setItem('loca_db_safety_backup', JSON.stringify(parsed));
 
+        persistToBackend(
+          vList,
+          rList,
+          tList,
+          fList,
+          parsed.users || usersRef.current,
+          parsed.accessLogs || accessLogsRef.current,
+          parsed.interestedLeads || interestedLeadsRef.current,
+          true,
+          { forceReplace: true, reason: 'manual-backup-import-text' }
+        );
+
         showNotification('✓ Banco de dados importado e restaurado com sucesso!', 'success');
         setShowImportDialog(false);
         setImportText('');
@@ -1235,6 +1474,18 @@ export default function App() {
           localStorage.setItem('loca_transactions', JSON.stringify(tList));
           localStorage.setItem('loca_future_expenses', JSON.stringify(fList));
           localStorage.setItem('loca_db_safety_backup', JSON.stringify(parsed));
+
+          persistToBackend(
+            vList,
+            rList,
+            tList,
+            fList,
+            parsed.users || usersRef.current,
+            parsed.accessLogs || accessLogsRef.current,
+            parsed.interestedLeads || interestedLeadsRef.current,
+            true,
+            { forceReplace: true, reason: 'manual-backup-import-file' }
+          );
 
           showNotification('✓ Backup JSON importado e restaurado com sucesso!', 'success');
           setShowBackupMenu(false);
@@ -1865,9 +2116,22 @@ export default function App() {
       deviceInfo: deviceRepresentation
     };
 
-    const updatedLogs = [newLog, ...accessLogs];
+    const updatedLogs = [newLog, ...accessLogsRef.current];
     setAccessLogs(updatedLogs);
-    persistToBackend(vehicles, rentals, transactions, futureExpenses, users, updatedLogs);
+    // Only persist access log if already hydrated from live MongoDB (never overwrite DB during login!)
+    if (hydratedFromServerRef.current && !dbReadOnlyRef.current) {
+      persistToBackend(
+        vehiclesRef.current,
+        rentalsRef.current,
+        transactionsRef.current,
+        futureExpensesRef.current,
+        usersRef.current,
+        updatedLogs,
+        interestedLeadsRef.current,
+        false,
+        { reason: 'login-access-log' }
+      );
+    }
 
     showNotification(`✓ Bem-vindo de volta, ${user.name}! Sessão administrativa estabelecida.`, 'success');
   };
@@ -1896,9 +2160,88 @@ export default function App() {
       .sort((a, b) => a.date.localeCompare(b.date));
   }, [transactions]);
 
+  const handleRescueExport = () => {
+    const backupObj = {
+      vehicles,
+      rentals,
+      transactions,
+      futureExpenses,
+      users,
+      accessLogs,
+      interestedLeads,
+    };
+    const blob = new Blob([JSON.stringify(backupObj, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `resgate_local_${getBrasiliaDateStr()}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    showNotification('✓ Cópia local baixada com sucesso!', 'success');
+  };
+
+  const handleRescueRestoreToMongo = async () => {
+    await persistToBackend(
+      vehicles,
+      rentals,
+      transactions,
+      futureExpenses,
+      users,
+      accessLogs,
+      interestedLeads,
+      true,
+      { forceReplace: true, reason: 'local-rescue-restore' }
+    );
+    setRescueRestoreConfirm(false);
+  };
+
+  const rescuePanel = isRescueMode ? (
+    <div className="bg-emerald-950 text-white border-b-2 border-emerald-400 px-4 py-4 shadow-lg">
+      <div className="max-w-5xl mx-auto flex flex-col gap-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <p className="text-sm font-black uppercase tracking-wider text-emerald-300">
+              Modo Resgate Local Ativo — Nuvem Pausada
+            </p>
+            <p className="text-xs text-emerald-100 mt-0.5">
+              Lendo exclusivamente a memória local deste aparelho sem baixar nem sobrescrever nada: <strong>{transactions.length} lançamentos</strong>, caixa calculado de <strong>{formatCurrency(financials.currentCash)}</strong>.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRescueExport}
+              className="px-3.5 py-2 rounded-lg bg-white text-emerald-900 hover:bg-emerald-50 text-xs font-bold cursor-pointer"
+            >
+              Baixar JSON deste Aparelho
+            </button>
+            {!rescueRestoreConfirm ? (
+              <button
+                type="button"
+                onClick={() => setRescueRestoreConfirm(true)}
+                className="px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-emerald-950 text-xs font-bold cursor-pointer"
+              >
+                Restaurar no MongoDB
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleRescueRestoreToMongo}
+                className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black cursor-pointer"
+              >
+                Confirmar Restauração no MongoDB
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (!currentUser) {
     return (
       <>
+        {rescuePanel}
         <LoginScreen onLogin={handleLogin} users={users} />
         {toast && (
           <div className="fixed top-4 right-4 z-50 animate-bounce">
@@ -1921,6 +2264,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50/50 flex flex-col font-sans overflow-x-hidden w-full">
+      {rescuePanel}
       {/* Elegant mobile pull-to-refresh indicators with clean micro-interaction animations */}
       {(pullDistance > 0 || isRefreshing) && (
         <div 
@@ -2416,6 +2760,26 @@ export default function App() {
             : 'flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 space-y-6'
         }
       >
+        {dbReadOnly && (
+          <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+              <div className="text-xs sm:text-sm">
+                <p className="font-bold">Modo Proteção Somente Leitura Ativo</p>
+                <p className="text-amber-800">
+                  O servidor MongoDB não respondeu ao carregar. Gravações foram pausadas automaticamente para impedir qualquer sobrescrita dos seus dados.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => forceReloadFromServer(true)}
+              className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold shrink-0 cursor-pointer transition-colors"
+            >
+              Reconectar e Sincronizar
+            </button>
+          </div>
+        )}
         
         {activeTab === 'dashboard' && (
           <div className="space-y-6 animate-fade-in">
