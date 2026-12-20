@@ -14,8 +14,8 @@ import {
   isFinancingTransaction,
   isMaintenanceTransaction,
   isOccasionalAcquisitionTransaction,
-} from "../utils/transactions";
-import { getRentalDiscountSummary } from "../utils/rentalDiscount";
+} from "../utils/transactions.js";
+import { getRentalDiscountSummary } from "../utils/rentalDiscount.js";
 
 interface AppDataSnapshot {
   vehicles?: any[];
@@ -1499,7 +1499,8 @@ export async function handleSkywalkerChatStream(
 // ============================================================================
 // GEMINI LIVE API — REAL-TIME VOICE WEBSOCKET BRIDGE (gemini-4-live on v1beta)
 // ============================================================================
-const LIVE_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
+function getLiveFunctionDeclarations(): FunctionDeclaration[] {
+  return [
   // Read Tools (execute immediately, NON_BLOCKING required for LOW thinking)
   {
     name: "consultar_extrato_transacoes",
@@ -1674,7 +1675,8 @@ const LIVE_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       required: ["confirmationId", "approved"],
     },
   },
-];
+  ];
+}
 
 function summarizeWriteAction(name: string, args: Record<string, any>): string {
   switch (name) {
@@ -1844,7 +1846,7 @@ ${executiveJson}${recentTranscript}`;
               thinkingConfig: {
                 thinkingLevel: ThinkingLevel.LOW,
               },
-              tools: [{ functionDeclarations: LIVE_FUNCTION_DECLARATIONS }],
+              tools: [{ functionDeclarations: getLiveFunctionDeclarations() }],
               systemInstruction,
             },
             callbacks: {

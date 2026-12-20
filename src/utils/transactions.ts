@@ -1,4 +1,4 @@
-import type { Transaction } from '../types';
+import type { Transaction } from '../types.js';
 
 /**
  * Checks if a transaction is an occasional capital outlay / withdrawal that should NOT enter

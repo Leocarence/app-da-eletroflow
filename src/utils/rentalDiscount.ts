@@ -1,4 +1,4 @@
-import type { Rental, Transaction } from '../types';
+import type { Rental, Transaction } from '../types.js';
 
 function addDaysYmd(dateStr: string, days: number): string {
   const dt = new Date(`${dateStr}T12:00:00Z`);

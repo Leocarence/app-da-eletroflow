@@ -2,7 +2,7 @@ import {
   connectToDatabase,
   safeSaveToMongo,
   validatePayloadShape,
-} from '../src/db/mongodb';
+} from '../src/db/mongodb.js';
 
 export default async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Credentials', 'true');

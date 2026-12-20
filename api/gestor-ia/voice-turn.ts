@@ -1,5 +1,5 @@
-import { handleSkywalkerVoiceTurn } from "../../src/server/skywalkerEngine";
-import { connectToDatabase, safeLoadFromMongo } from "../../src/db/mongodb";
+import { handleSkywalkerVoiceTurn } from "../../src/server/skywalkerEngine.js";
+import { connectToDatabase, safeLoadFromMongo } from "../../src/db/mongodb.js";
 
 export default async function handler(req: any, res: any) {
   res.setHeader("Access-Control-Allow-Credentials", "true");
