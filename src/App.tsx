@@ -50,7 +50,9 @@ import {
   Database,
   ArrowDown,
   Bot,
-  Sparkles
+  Sparkles,
+  Download,
+  History
 } from 'lucide-react';
 
 const INITIAL_USERS: AppUser[] = [
@@ -644,6 +646,29 @@ export default function App() {
   const [showImportDialog, setShowImportDialog] = useState(false);
   const [importText, setImportText] = useState('');
   const [showDbDiagnosticsModal, setShowDbDiagnosticsModal] = useState(false);
+  const [showDailyBackupsModal, setShowDailyBackupsModal] = useState(false);
+  const [dailyBackups, setDailyBackups] = useState<
+    Array<{
+      dateKey: string;
+      createdAt?: string;
+      updatedAt?: string;
+      source?: string;
+      actorEmail?: string;
+      sourceVersion?: number;
+      txCount: number;
+      vehiclesCount: number;
+      rentalsCount: number;
+      futureExpensesCount?: number;
+      cashEstimate: number;
+      latestTxDate?: string;
+      sizeBytes?: number;
+    }>
+  >([]);
+  const [dailyBackupsTodayKey, setDailyBackupsTodayKey] = useState('');
+  const [loadingDailyBackups, setLoadingDailyBackups] = useState(false);
+  const [dailyBackupActionBusy, setDailyBackupActionBusy] = useState<string | null>(null);
+  const [confirmRestoreDateKey, setConfirmRestoreDateKey] = useState<string | null>(null);
+  const [dailyBackupsError, setDailyBackupsError] = useState<string | null>(null);
 
   // Change password modal state variables
   const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
@@ -1452,6 +1477,127 @@ export default function App() {
     URL.revokeObjectURL(url);
     showNotification('Backup exportado e baixado no seu computador!', 'success');
     setShowBackupMenu(false);
+  };
+
+  // Load 5-day rolling automatic daily backups from MongoDB
+  const fetchDailyBackupsList = async () => {
+    setLoadingDailyBackups(true);
+    setDailyBackupsError(null);
+    try {
+      const res = await fetch('/api/daily-backups', {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          'x-user-email': currentUser?.email || '',
+        },
+      });
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || 'Falha ao carregar backups diários.');
+      }
+      setDailyBackups(Array.isArray(json.backups) ? json.backups : []);
+      setDailyBackupsTodayKey(json.todayKey || getBrasiliaDateStr());
+    } catch (err: any) {
+      setDailyBackupsError(err?.message || 'Não foi possível consultar os backups diários.');
+    } finally {
+      setLoadingDailyBackups(false);
+    }
+  };
+
+  const openDailyBackupsModal = () => {
+    setShowBackupMenu(false);
+    setConfirmRestoreDateKey(null);
+    setShowDailyBackupsModal(true);
+    void fetchDailyBackupsList();
+  };
+
+  const handleCreateDailyBackupNow = async () => {
+    setDailyBackupActionBusy('create_now');
+    setDailyBackupsError(null);
+    try {
+      const res = await fetch('/api/daily-backups', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-email': currentUser?.email || '',
+        },
+        body: JSON.stringify({ action: 'create_now' }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || 'Não foi possível atualizar o backup de hoje.');
+      }
+      setDailyBackups(Array.isArray(json.backups) ? json.backups : []);
+      setDailyBackupsTodayKey(json.todayKey || getBrasiliaDateStr());
+      showNotification('Backup diário de hoje salvo com sucesso na nuvem!', 'success');
+    } catch (err: any) {
+      const msg = err?.message || 'Erro ao gerar backup diário.';
+      setDailyBackupsError(msg);
+      showNotification(msg, 'error');
+    } finally {
+      setDailyBackupActionBusy(null);
+    }
+  };
+
+  const handleDownloadDailyBackup = async (dateKey: string) => {
+    setDailyBackupActionBusy(`download_${dateKey}`);
+    try {
+      const res = await fetch(`/api/daily-backups?download=${encodeURIComponent(dateKey)}`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          'x-user-email': currentUser?.email || '',
+        },
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Falha ao baixar backup JSON.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `eletroflow_backup_${dateKey}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      showNotification(`Backup de ${dateKey.split('-').reverse().join('/')} baixado!`, 'success');
+    } catch (err: any) {
+      showNotification(err?.message || 'Erro ao baixar arquivo JSON.', 'error');
+    } finally {
+      setDailyBackupActionBusy(null);
+    }
+  };
+
+  const handleRestoreDailyBackup = async (dateKey: string) => {
+    setDailyBackupActionBusy(`restore_${dateKey}`);
+    setDailyBackupsError(null);
+    try {
+      const res = await fetch('/api/daily-backups', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-email': currentUser?.email || '',
+        },
+        body: JSON.stringify({ action: 'restore', dateKey }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || 'Falha ao restaurar backup diário.');
+      }
+      setConfirmRestoreDateKey(null);
+      setShowDailyBackupsModal(false);
+      await forceReloadFromServer(false);
+      showNotification(
+        `Banco restaurado para o backup de ${dateKey.split('-').reverse().join('/')} (${json.summary?.txCount ?? ''} lançamentos)!`,
+        'success'
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'Erro ao restaurar backup.';
+      setDailyBackupsError(msg);
+      showNotification(msg, 'error');
+    } finally {
+      setDailyBackupActionBusy(null);
+    }
   };
 
   // Plain JSON copy to clipboard
@@ -2831,7 +2977,17 @@ export default function App() {
                   </button>
 
                   {showBackupMenu && (
-                    <div className="absolute right-0 mt-2 w-56 bg-white rounded-xl border border-slate-100 shadow-premium p-1.5 z-50 text-xs text-slate-700">
+                    <div className="absolute right-0 mt-2 w-60 bg-white rounded-xl border border-slate-100 shadow-premium p-1.5 z-50 text-xs text-slate-700">
+                      <button
+                        onClick={openDailyBackupsModal}
+                        className="w-full text-left px-3 py-2 bg-emerald-50/70 hover:bg-emerald-50 text-emerald-800 rounded-lg flex items-center justify-between gap-2 font-bold cursor-pointer mb-1 border border-emerald-200/70"
+                      >
+                        <span className="flex items-center gap-2">
+                          <History className="h-4 w-4 text-emerald-600 shrink-0" />
+                          Backups Diários (5 Dias)
+                        </span>
+                        <span className="text-[10px] font-mono bg-emerald-600 text-white px-1.5 py-0.5 rounded">AUTO</span>
+                      </button>
                       <button
                         onClick={handleExportBackup}
                         className="w-full text-left px-3 py-2 hover:bg-slate-50 rounded-lg flex items-center gap-2 font-medium cursor-pointer"
@@ -2957,7 +3113,17 @@ export default function App() {
                     </button>
 
                     {showBackupMenu && (
-                      <div className="absolute right-0 mt-2 w-48 bg-white rounded-xl border border-slate-100 shadow-premium p-1.5 z-50 text-xs text-slate-700">
+                      <div className="absolute right-0 mt-2 w-52 bg-white rounded-xl border border-slate-100 shadow-premium p-1.5 z-50 text-xs text-slate-700">
+                        <button
+                          onClick={openDailyBackupsModal}
+                          className="w-full text-left px-2 py-2 bg-emerald-50/80 hover:bg-emerald-50 text-emerald-800 rounded-lg flex items-center justify-between gap-1.5 font-bold cursor-pointer mb-1 border border-emerald-200/70"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <History className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                            Backups (5 Dias)
+                          </span>
+                          <span className="text-[9px] font-mono bg-emerald-600 text-white px-1 py-0.5 rounded">AUTO</span>
+                        </button>
                         <button
                           onClick={handleExportBackup}
                           className="w-full text-left px-2 py-1.5 hover:bg-slate-50 rounded-lg flex items-center gap-1.5 font-medium cursor-pointer"
@@ -4029,6 +4195,198 @@ export default function App() {
                 className="px-4 py-2 bg-brand-500 hover:bg-brand-600 text-white rounded-lg text-xs font-bold font-sans transition-all shadow-premium cursor-pointer"
               >
                 Entendi, Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: BACKUPS DIÁRIOS AUTOMÁTICOS (CICLO ROTATIVO DE 5 DIAS) */}
+      {showDailyBackupsModal && (
+        <div className="fixed inset-0 z-[115] flex items-center justify-center bg-slate-900/65 backdrop-blur-xs p-4 animate-fade-in">
+          <div className="bg-white rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col p-6 shadow-premium-lg border border-slate-100 font-sans">
+            <div className="flex justify-between items-start gap-3 mb-4 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="font-display font-bold text-slate-900 text-base flex items-center gap-2">
+                  <History className="h-5 w-5 text-emerald-600 shrink-0" />
+                  Backups Diários Automáticos (Ciclo de 5 Dias)
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Salva automaticamente 1 JSON completo por dia (horário de Brasília) em coleção isolada no MongoDB Atlas. Ao entrar o 6º dia, o backup mais antigo é substituído automaticamente.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmRestoreDateKey(null);
+                  setShowDailyBackupsModal(false);
+                }}
+                className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-400 hover:text-slate-600 transition-all cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4 bg-slate-50 border border-slate-200/80 rounded-xl px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-slate-600">
+                <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
+                <span>
+                  Retenção ativa: <strong className="text-slate-900">{dailyBackups.length} / 5 dias</strong> armazenados com trava anti-corrupção.
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={dailyBackupActionBusy !== null}
+                onClick={handleCreateDailyBackupNow}
+                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
+              >
+                <RefreshCcw className={`h-3.5 w-3.5 ${dailyBackupActionBusy === 'create_now' ? 'animate-spin' : ''}`} />
+                {dailyBackupActionBusy === 'create_now' ? 'Salvando...' : 'Atualizar Backup de Hoje'}
+              </button>
+            </div>
+
+            {dailyBackupsError && (
+              <div className="mb-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl px-3.5 py-2.5 text-xs font-medium flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>{dailyBackupsError}</span>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+              {loadingDailyBackups ? (
+                <div className="py-12 text-center text-slate-400 text-xs font-medium flex flex-col items-center gap-2">
+                  <RefreshCcw className="h-5 w-5 animate-spin text-emerald-500" />
+                  Carregando backups diários da nuvem...
+                </div>
+              ) : dailyBackups.length === 0 ? (
+                <div className="py-10 text-center text-slate-500 text-xs bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                  Nenhum backup diário encontrado ainda. Clique em <strong>Atualizar Backup de Hoje</strong> acima para gerar o primeiro.
+                </div>
+              ) : (
+                dailyBackups.map((item) => {
+                  const isToday = item.dateKey === dailyBackupsTodayKey;
+                  const formattedDate = item.dateKey.split('-').reverse().join('/');
+                  const sizeKb = item.sizeBytes ? `${(item.sizeBytes / 1024).toFixed(1)} KB` : '—';
+                  const updatedStr = item.updatedAt
+                    ? new Date(item.updatedAt).toLocaleTimeString('pt-BR', {
+                        timeZone: 'America/Sao_Paulo',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })
+                    : '';
+                  const sourceLabel =
+                    item.source === 'vercel-cron'
+                      ? 'Cron 00h'
+                      : item.source === 'manual'
+                      ? 'Manual'
+                      : 'Automático';
+                  const isConfirming = confirmRestoreDateKey === item.dateKey;
+                  const isRestoring = dailyBackupActionBusy === `restore_${item.dateKey}`;
+                  const isDownloading = dailyBackupActionBusy === `download_${item.dateKey}`;
+
+                  return (
+                    <div
+                      key={item.dateKey}
+                      className={`rounded-xl border p-3.5 transition-all ${
+                        isToday
+                          ? 'border-emerald-200 bg-emerald-50/30'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-slate-900 text-sm">
+                              {formattedDate}
+                            </span>
+                            {isToday && (
+                              <span className="text-[10px] font-bold uppercase tracking-wider bg-emerald-600 text-white px-2 py-0.5 rounded">
+                                Hoje
+                              </span>
+                            )}
+                            <span className="text-[10px] font-semibold bg-slate-100 text-slate-600 px-2 py-0.5 rounded border border-slate-200">
+                              {sourceLabel}{updatedStr ? ` · ${updatedStr}` : ''}
+                            </span>
+                            <span className="text-[10px] font-mono text-slate-400">
+                              {sizeKb}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600">
+                            <span>
+                              Caixa: <strong className="text-slate-900 font-mono">{formatCurrency(item.cashEstimate || 0)}</strong>
+                            </span>
+                            <span>•</span>
+                            <span>
+                              <strong>{item.txCount}</strong> lançamentos
+                            </span>
+                            <span>•</span>
+                            <span>
+                              <strong>{item.vehiclesCount}</strong> veículos · <strong>{item.rentalsCount}</strong> contratos
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={dailyBackupActionBusy !== null}
+                            onClick={() => handleDownloadDailyBackup(item.dateKey)}
+                            className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer"
+                            title="Baixar arquivo JSON completo deste dia"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            {isDownloading ? 'Baixando...' : 'Baixar JSON'}
+                          </button>
+
+                          {!isConfirming ? (
+                            <button
+                              type="button"
+                              disabled={dailyBackupActionBusy !== null}
+                              onClick={() => setConfirmRestoreDateKey(item.dateKey)}
+                              className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 disabled:opacity-50 rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer"
+                            >
+                              <RefreshCcw className="h-3.5 w-3.5" />
+                              Restaurar
+                            </button>
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={dailyBackupActionBusy !== null}
+                                onClick={() => handleRestoreDailyBackup(item.dateKey)}
+                                className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold transition-all cursor-pointer"
+                              >
+                                {isRestoring ? 'Restaurando...' : 'Confirmar?'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={dailyBackupActionBusy !== null}
+                                onClick={() => setConfirmRestoreDateKey(null)}
+                                className="px-2 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg text-[11px] font-bold transition-all cursor-pointer"
+                              >
+                                Não
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="border-t border-slate-100 pt-3.5 mt-4 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+              <span>Antes de qualquer restauração, o estado atual também é arquivado em snapshot de segurança.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmRestoreDateKey(null);
+                  setShowDailyBackupsModal(false);
+                }}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold transition-all cursor-pointer shrink-0"
+              >
+                Fechar
               </button>
             </div>
           </div>

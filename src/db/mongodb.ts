@@ -6,9 +6,31 @@ let lastAttemptTime = 0;
 let connectPromise: Promise<boolean> | null = null;
 const RETRY_COOLDOWN_MS = 3000;
 const MAX_SNAPSHOTS = 20;
+export const MAX_DAILY_BACKUPS = 5;
+
+let lastEnsuredDailyBackupDate = "";
+let dailyBackupInFlight: Promise<any> | null = null;
 
 // One-time atomic browser cache restoration token — empty string = normal operation mode
 export const ONE_TIME_CACHE_RESTORE_ID = "";
+
+/**
+ * Returns the calendar date key (YYYY-MM-DD) in Brasília timezone (America/Sao_Paulo).
+ */
+export function getBrasiliaDateKey(date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Sao_Paulo",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(date);
+  } catch {
+    // Fallback to UTC-3 offset
+    const brt = new Date(date.getTime() - 3 * 60 * 60 * 1000);
+    return brt.toISOString().slice(0, 10);
+  }
+}
 
 /**
  * Returns connection diagnostics and status.
@@ -161,6 +183,30 @@ const EletroflowSnapshotSchema = new Schema(
 
 export const EletroflowSnapshotModel = (mongoose.models.EletroflowSnapshot ||
   mongoose.model("EletroflowSnapshot", EletroflowSnapshotSchema)) as any;
+
+// Automatic 5-day rolling daily JSON backups (isolated collection, 1 doc per Brasília calendar day)
+const EletroflowDailyBackupSchema = new Schema(
+  {
+    dateKey: { type: String, required: true, unique: true, index: true },
+    createdAt: { type: Date, default: Date.now },
+    updatedAt: { type: Date, default: Date.now },
+    source: { type: String, default: "auto-daily" },
+    actorEmail: { type: String, default: "" },
+    sourceVersion: { type: Number, default: 1 },
+    txCount: { type: Number, default: 0 },
+    vehiclesCount: { type: Number, default: 0 },
+    rentalsCount: { type: Number, default: 0 },
+    futureExpensesCount: { type: Number, default: 0 },
+    cashEstimate: { type: Number, default: 0 },
+    latestTxDate: { type: String, default: "" },
+    sizeBytes: { type: Number, default: 0 },
+    data: { type: Schema.Types.Mixed, required: true },
+  },
+  { minimize: false, collection: "eletroflow_daily_backups" }
+);
+
+export const EletroflowDailyBackupModel = (mongoose.models.EletroflowDailyBackup ||
+  mongoose.model("EletroflowDailyBackup", EletroflowDailyBackupSchema)) as any;
 
 export function computeDataEtag(version: number, updatedAt?: Date | string | null): string {
   const ts = updatedAt ? new Date(updatedAt).getTime() : 0;
@@ -330,7 +376,7 @@ export function buildServerDataSummary(data: any): ServerDataSummary {
   };
 }
 
-function isAuthorizedAdminEmail(actorEmail: string, existingData: any): boolean {
+export function isAuthorizedAdminEmail(actorEmail: string, existingData: any): boolean {
   const email = (actorEmail || "").trim().toLowerCase();
   if (!email) return false;
   if (email === "leojoex@hotmail.com" || email === "carenceveiculos@gmail.com") {
@@ -376,6 +422,10 @@ export async function safeLoadFromMongo(): Promise<{
     typeof doc.lastCacheRestoreId === "string" ? doc.lastCacheRestoreId : "";
   const restorePending =
     Boolean(ONE_TIME_CACHE_RESTORE_ID) && lastCacheRestoreId !== ONE_TIME_CACHE_RESTORE_ID;
+
+  if (!restorePending) {
+    triggerLazyDailyBackupIfNeeded();
+  }
 
   return {
     found: true,
@@ -574,6 +624,7 @@ export async function safeSaveToMongo(
     }
 
     const finalUpdatedAt = updated.updatedAt ? new Date(updated.updatedAt) : now;
+    triggerLazyDailyBackupIfNeeded();
     return {
       ok: true,
       version: nextVersion,
@@ -639,4 +690,305 @@ export async function inspectMongoInventory() {
   }
   return { collections: collectionNames, counts, docs };
 }
+
+const DATE_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+export function isValidDailyBackupDateKey(dateKey: string): boolean {
+  return typeof dateKey === "string" && DATE_KEY_REGEX.test(dateKey.trim());
+}
+
+export async function verifyAdminInMongo(actorEmail: string): Promise<boolean> {
+  const email = (actorEmail || "").trim().toLowerCase();
+  if (!email) return false;
+  if (email === "leojoex@hotmail.com" || email === "carenceveiculos@gmail.com") {
+    return true;
+  }
+  const existingDoc = await EletroflowModel.findOne({ key: "eletroflow_data" })
+    .select("data.users")
+    .maxTimeMS(5000)
+    .lean();
+  return isAuthorizedAdminEmail(email, existingDoc?.data);
+}
+
+/**
+ * Ensures a daily JSON backup exists for today's Brasília calendar date and enforces
+ * a strict 5-day FIFO rolling window (when Day 6 arrives, the oldest day is pruned).
+ */
+export async function ensureDailyBackup(
+  options: {
+    forceUpdateToday?: boolean;
+    source?: "vercel-cron" | "auto-daily" | "manual";
+    actorEmail?: string;
+  } = {}
+): Promise<{
+  ok: boolean;
+  action: "created" | "updated" | "skipped_existing" | "skipped_empty" | "blocked_integrity";
+  dateKey: string;
+  prunedDates: string[];
+  summary?: ServerDataSummary;
+  sizeBytes?: number;
+  error?: string;
+}> {
+  const dateKey = getBrasiliaDateKey();
+  const forceUpdateToday = options.forceUpdateToday === true;
+  const source = options.source || "auto-daily";
+  const actorEmail = (options.actorEmail || "").trim().slice(0, 120);
+
+  if (!forceUpdateToday) {
+    const existingMeta = await EletroflowDailyBackupModel.findOne({ dateKey })
+      .select("_id dateKey txCount vehiclesCount rentalsCount cashEstimate latestTxDate sizeBytes")
+      .maxTimeMS(5000)
+      .lean();
+    if (existingMeta) {
+      lastEnsuredDailyBackupDate = dateKey;
+      return {
+        ok: true,
+        action: "skipped_existing",
+        dateKey,
+        prunedDates: [],
+        summary: {
+          txCount: existingMeta.txCount || 0,
+          vehiclesCount: existingMeta.vehiclesCount || 0,
+          rentalsCount: existingMeta.rentalsCount || 0,
+          cashEstimate: existingMeta.cashEstimate || 0,
+          latestTxDate: existingMeta.latestTxDate || "",
+        },
+        sizeBytes: existingMeta.sizeBytes || 0,
+      };
+    }
+  }
+
+  const liveDoc = await EletroflowModel.findOne({ key: "eletroflow_data" }).maxTimeMS(8000).lean();
+  if (!liveDoc || !liveDoc.data) {
+    return {
+      ok: false,
+      action: "skipped_empty",
+      dateKey,
+      prunedDates: [],
+      error: "Banco de dados principal vazio; backup diário ignorado.",
+    };
+  }
+
+  const validation = validatePayloadShape(liveDoc.data);
+  if (!validation.valid || !validation.cleanPayload) {
+    return {
+      ok: false,
+      action: "blocked_integrity",
+      dateKey,
+      prunedDates: [],
+      error: validation.error || "Estrutura do banco inválida para backup.",
+    };
+  }
+
+  const cleanData = validation.cleanPayload;
+  if (cleanData.vehicles.length === 0 || cleanData.transactions.length === 0) {
+    return {
+      ok: false,
+      action: "blocked_integrity",
+      dateKey,
+      prunedDates: [],
+      error: "Proteção de integridade: backup diário bloqueado porque veículos ou lançamentos estão vazios.",
+    };
+  }
+
+  const existingToday = await EletroflowDailyBackupModel.findOne({ dateKey }).maxTimeMS(6000).lean();
+
+  // For automated triggers (cron/auto-daily), never overwrite a healthy backup of today with a sudden data drop
+  if (existingToday && existingToday.data && source !== "manual") {
+    const guard = checkDataLossGuard(existingToday.data, cleanData, false);
+    if (!guard.allowed) {
+      return {
+        ok: false,
+        action: "blocked_integrity",
+        dateKey,
+        prunedDates: [],
+        error: guard.reason || "Proteção de integridade impediu sobrescrita do backup saudável de hoje.",
+      };
+    }
+  }
+
+  const summary = buildServerDataSummary(cleanData);
+  const futureExpensesCount = Array.isArray(cleanData.futureExpenses) ? cleanData.futureExpenses.length : 0;
+  const sizeBytes = Buffer.byteLength(JSON.stringify(cleanData), "utf8");
+  const now = new Date();
+  const sourceVersion =
+    typeof liveDoc.version === "number" && liveDoc.version > 0 ? liveDoc.version : 1;
+
+  await EletroflowDailyBackupModel.findOneAndUpdate(
+    { dateKey },
+    {
+      $set: {
+        updatedAt: now,
+        source,
+        actorEmail,
+        sourceVersion,
+        txCount: summary.txCount,
+        vehiclesCount: summary.vehiclesCount,
+        rentalsCount: summary.rentalsCount,
+        futureExpensesCount,
+        cashEstimate: summary.cashEstimate,
+        latestTxDate: summary.latestTxDate,
+        sizeBytes,
+        data: cleanData,
+      },
+      $setOnInsert: {
+        createdAt: now,
+      },
+    },
+    { upsert: true, new: true }
+  ).maxTimeMS(8000);
+
+  // Enforce strict 5-day rolling ring: keep the 5 newest dateKeys, prune anything older
+  const overflowDocs = await EletroflowDailyBackupModel.find({})
+    .sort({ dateKey: -1 })
+    .skip(MAX_DAILY_BACKUPS)
+    .select("_id dateKey")
+    .maxTimeMS(5000)
+    .lean();
+
+  const prunedDates: string[] = [];
+  if (overflowDocs.length > 0) {
+    for (const d of overflowDocs) {
+      if (d?.dateKey) prunedDates.push(String(d.dateKey));
+    }
+    await EletroflowDailyBackupModel.deleteMany({
+      _id: { $in: overflowDocs.map((d: any) => d._id) },
+    }).maxTimeMS(5000);
+  }
+
+  lastEnsuredDailyBackupDate = dateKey;
+  console.log(
+    `[DailyBackup] ${existingToday ? "Updated" : "Created"} ${dateKey} (${source}, v${sourceVersion}, ${summary.txCount} txs, R$ ${summary.cashEstimate})${
+      prunedDates.length > 0 ? ` — pruned oldest: ${prunedDates.join(", ")}` : ""
+    }`
+  );
+
+  return {
+    ok: true,
+    action: existingToday ? "updated" : "created",
+    dateKey,
+    prunedDates,
+    summary,
+    sizeBytes,
+  };
+}
+
+/**
+ * Non-blocking O(1) lazy fallback trigger so the very first request of each Brasília day
+ * creates today's backup even if the scheduled Cron has not fired yet.
+ */
+export function triggerLazyDailyBackupIfNeeded(): void {
+  const todayKey = getBrasiliaDateKey();
+  if (lastEnsuredDailyBackupDate === todayKey || dailyBackupInFlight) {
+    return;
+  }
+  dailyBackupInFlight = ensureDailyBackup({
+    forceUpdateToday: false,
+    source: "auto-daily",
+  })
+    .catch((err) => {
+      console.warn("[DailyBackup] Non-fatal lazy backup error:", err);
+    })
+    .finally(() => {
+      dailyBackupInFlight = null;
+    });
+}
+
+export async function listDailyBackups() {
+  return EletroflowDailyBackupModel.find({})
+    .sort({ dateKey: -1 })
+    .limit(MAX_DAILY_BACKUPS)
+    .select(
+      "_id dateKey createdAt updatedAt source actorEmail sourceVersion txCount vehiclesCount rentalsCount futureExpensesCount cashEstimate latestTxDate sizeBytes"
+    )
+    .maxTimeMS(5000)
+    .lean();
+}
+
+export async function getDailyBackupByDate(dateKey: string) {
+  if (!isValidDailyBackupDateKey(dateKey)) {
+    return null;
+  }
+  return EletroflowDailyBackupModel.findOne({ dateKey: dateKey.trim() }).maxTimeMS(8000).lean();
+}
+
+export async function restoreFromDailyBackup(
+  dateKey: string,
+  actorEmail: string
+): Promise<
+  | {
+      ok: true;
+      dateKey: string;
+      version: number;
+      etag: string;
+      savedAt: string;
+      summary: ServerDataSummary;
+      restoredData: any;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  if (!isValidDailyBackupDateKey(dateKey)) {
+    return { ok: false, status: 400, error: "Data de backup inválida. Use o formato YYYY-MM-DD." };
+  }
+
+  const isAdmin = await verifyAdminInMongo(actorEmail);
+  if (!isAdmin) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Apenas administradores autorizados podem restaurar backups diários.",
+    };
+  }
+
+  const backupDoc = await getDailyBackupByDate(dateKey);
+  if (!backupDoc || !backupDoc.data) {
+    return { ok: false, status: 404, error: `Backup diário de ${dateKey} não encontrado.` };
+  }
+
+  const validation = validatePayloadShape(backupDoc.data);
+  if (!validation.valid || !validation.cleanPayload) {
+    return {
+      ok: false,
+      status: 400,
+      error: validation.error || "Conteúdo do backup está corrompido ou incompleto.",
+    };
+  }
+
+  const cleanData = validation.cleanPayload;
+  if (cleanData.vehicles.length === 0 || cleanData.transactions.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Backup recusado: veículos ou lançamentos estão vazios.",
+    };
+  }
+
+  // safeSaveToMongo automatically snapshots the current live DB into eletroflow_snapshots before overwriting!
+  const saveResult = await safeSaveToMongo(cleanData, {
+    forceReplace: true,
+    reason: `restore-daily-backup-${dateKey.trim()}`,
+    actorEmail,
+  });
+
+  if (!saveResult.ok) {
+    const failed = saveResult as Extract<typeof saveResult, { ok: false }>;
+    return {
+      ok: false,
+      status: failed.status || 500,
+      error: failed.error || "Falha ao gravar restauração no MongoDB.",
+    };
+  }
+
+  const saved = saveResult as Extract<typeof saveResult, { ok: true }>;
+  return {
+    ok: true,
+    dateKey: dateKey.trim(),
+    version: saved.version,
+    etag: saved.etag,
+    savedAt: saved.savedAt,
+    summary: buildServerDataSummary(cleanData),
+    restoredData: cleanData,
+  };
+}
+
 
