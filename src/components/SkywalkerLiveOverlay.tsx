@@ -46,6 +46,7 @@ interface SkywalkerLiveOverlayProps {
   isOpen: boolean;
   onClose: () => void;
   liveData: Record<string, any>;
+  recentHistory?: Array<{ role: 'user' | 'model'; text: string }>;
   onExecuteLiveAction: (name: string, args: Record<string, any>) => {
     executed: Array<{ type: string; description: string; targetTab?: any }>;
   };
@@ -315,12 +316,13 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
   isOpen,
   onClose,
   liveData,
+  recentHistory,
   onExecuteLiveAction,
   onCommitTurnToChat,
   showNotification,
 }) => {
   const [status, setStatus] = useState<LiveStatus>('connecting');
-  const [statusDetail, setStatusDetail] = useState<string>('Iniciando Skywalker ao Vivo...');
+  const [, setStatusDetail] = useState<string>('');
   const [isMuted, setIsMuted] = useState(false);
   const [showCaptions, setShowCaptions] = useState(true);
   const [amoledDim, setAmoledDim] = useState(false);
@@ -339,7 +341,7 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [sessionSeconds, setSessionSeconds] = useState(0);
-  const [isUserSpeaking, setIsUserSpeaking] = useState(false);
+  const [, setIsUserSpeaking] = useState(false);
 
   // Latest-prop refs so parent re-renders NEVER tear down or reboot the live session!
   const onCloseRef = useRef(onClose);
@@ -347,12 +349,14 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
   const onCommitTurnToChatRef = useRef(onCommitTurnToChat);
   const showNotificationRef = useRef(showNotification);
   const liveDataRef = useRef(liveData);
+  const recentHistoryPropRef = useRef(recentHistory);
 
   onCloseRef.current = onClose;
   onExecuteLiveActionRef.current = onExecuteLiveAction;
   onCommitTurnToChatRef.current = onCommitTurnToChat;
   showNotificationRef.current = showNotification;
   liveDataRef.current = liveData;
+  recentHistoryPropRef.current = recentHistory;
 
   // Internal session refs (zero stale closures)
   const wsRef = useRef<WebSocket | null>(null);
@@ -894,6 +898,8 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
       const uText =
         (typeof rData.userText === 'string' && rData.userText.trim()) || transcribedText;
       const mText = typeof rData.replyText === 'string' ? rData.replyText.trim() : '';
+      const chatText =
+        (typeof rData.chatText === 'string' && rData.chatText.trim()) || mText;
       const sources: LiveWebSource[] = Array.isArray(rData.sources) ? rData.sources : [];
 
       if (uText) setUserCaption(uText);
@@ -932,16 +938,16 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
       }
 
       if (uText) httpHistoryRef.current.push({ role: 'user', text: uText });
-      if (mText) httpHistoryRef.current.push({ role: 'model', text: mText });
+      if (chatText) httpHistoryRef.current.push({ role: 'model', text: chatText });
       if (httpHistoryRef.current.length > 10) {
         httpHistoryRef.current = httpHistoryRef.current.slice(-10);
       }
 
-      if (uText || mText || executedActions.length > 0) {
+      if (uText || chatText || executedActions.length > 0) {
         try {
           onCommitTurnToChatRef.current({
             userText: uText,
-            modelText: mText,
+            modelText: chatText,
             sources: sources.length > 0 ? sources : undefined,
             executedActions: executedActions.length > 0 ? executedActions : undefined,
           });
@@ -1163,8 +1169,25 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
 
       if (msg.type === 'interrupted') {
         clearAudioPlaybackQueue();
+        if (turnUserTextRef.current.trim() || turnModelTextRef.current.trim()) {
+          flushTurnToChat();
+        }
         setStatus('listening');
-        setStatusDetail('Ouvindo você...');
+        return;
+      }
+
+      if (msg.type === 'chat_artifact' && typeof msg.markdown === 'string' && msg.markdown.trim()) {
+        try {
+          onCommitTurnToChatRef.current({
+            userText: turnUserTextRef.current.trim(),
+            modelText: msg.markdown.trim(),
+            sources: turnSourcesRef.current.length > 0 ? [...turnSourcesRef.current] : undefined,
+          });
+          turnUserTextRef.current = '';
+          turnSourcesRef.current = [];
+        } catch (err) {
+          console.error('[Skywalker Live Artifact Commit Error]:', err);
+        }
         return;
       }
 
@@ -1182,7 +1205,6 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
 
       if (msg.type === 'status' && msg.text) {
         setStatus(msg.searchingWeb ? 'searching_web' : 'thinking');
-        setStatusDetail(msg.text);
         return;
       }
 
@@ -1362,7 +1384,13 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
     transportModeRef.current = 'ws';
     wsEverOpenedRef.current = false;
     httpBusyRef.current = false;
-    httpHistoryRef.current = [];
+    const seedHistory = Array.isArray(recentHistoryPropRef.current)
+      ? recentHistoryPropRef.current.slice(-8)
+      : [];
+    httpHistoryRef.current = [...seedHistory];
+    recentHistoryRecapRef.current = seedHistory
+      .slice(-6)
+      .map((m) => `${m.role === 'user' ? 'Usuário' : 'Skywalker'}: ${m.text.slice(0, 300)}`);
     preRollChunksRef.current = [];
     speechChunksRef.current = [];
     isUserSpeakingRef.current = false;
@@ -1946,37 +1974,11 @@ export const SkywalkerLiveOverlay: React.FC<SkywalkerLiveOverlayProps> = ({
             ref={canvasRef}
             className="w-[220px] h-[220px] sm:w-[280px] sm:h-[280px]"
           />
-          {status === 'connecting' || status === 'reconnecting' || status === 'thinking' ? (
-            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <Loader2 className="h-7 w-7 text-white/90 animate-spin" />
-            </div>
-          ) : status === 'searching_web' ? (
-            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <Globe className="h-7 w-7 text-white/95 animate-pulse" />
-            </div>
-          ) : isMuted ? (
+          {isMuted ? (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
               <MicOff className="h-7 w-7 text-amber-200" />
             </div>
           ) : null}
-        </div>
-
-        {/* Live status subtitle */}
-        <div className="mt-2 flex flex-col items-center gap-1.5 text-center">
-          <p className="text-sm sm:text-base font-medium text-slate-100 tracking-tight">
-            {isMuted ? 'Microfone silenciado' : statusDetail}
-          </p>
-          <p className="text-[11px] text-slate-400">
-            {status === 'speaking'
-              ? transportModeRef.current === 'http_voice'
-                ? 'Toque na esfera para interromper e falar'
-                : 'Você pode interromper falando a qualquer momento'
-              : isUserSpeaking && transportModeRef.current === 'http_voice'
-              ? 'Captando sua voz • pare de falar ou toque na esfera para enviar'
-              : wakeLockActive
-              ? 'Tela ativa + áudio em segundo plano protegidos'
-              : 'Áudio contínuo pronto para celular e tela bloqueada'}
-          </p>
         </div>
 
         {/* Error banner with instant retry */}

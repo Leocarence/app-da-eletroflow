@@ -1111,20 +1111,20 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
   const handleCommitLiveTurn = (turn: LiveTurnPayload) => {
     const nowTime = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
     const appended: ChatMessage[] = [];
-    if (turn.userText) {
+    if (turn.userText && turn.userText.trim()) {
       appended.push({
-        id: 'live_u_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+        id: 'live_u_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
         role: 'user',
-        text: turn.userText,
+        text: turn.userText.trim(),
         timestamp: nowTime,
         origin: 'live',
       });
     }
-    if (turn.modelText || (turn.executedActions && turn.executedActions.length > 0)) {
+    if ((turn.modelText && turn.modelText.trim()) || (turn.executedActions && turn.executedActions.length > 0)) {
       appended.push({
-        id: 'live_m_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+        id: 'live_m_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
         role: 'model',
-        text: turn.modelText || 'Ação executada durante a Conversa ao Vivo.',
+        text: (turn.modelText && turn.modelText.trim()) || 'Ação executada durante a Conversa ao Vivo.',
         timestamp: nowTime,
         origin: 'live',
         sources: turn.sources,
@@ -1135,7 +1135,13 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
       });
     }
     if (appended.length > 0) {
-      setMessages((prev) => [...prev, ...appended]);
+      setMessages((prev) => {
+        const next = [...prev, ...appended];
+        try {
+          localStorage.setItem('loca_skywalker_chat', JSON.stringify(next));
+        } catch {}
+        return next;
+      });
     }
   };
 
@@ -1193,11 +1199,7 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
       setAttachments([]);
     }
     setIsLoading(true);
-    setStreamingStatus(
-      responseMode === 'deep'
-        ? 'Preparando análise profunda...'
-        : 'Skywalker conectando...'
-    );
+    setStreamingStatus('');
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -1274,8 +1276,8 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
               continue;
             }
 
-            if (eventType === 'status' && payload.text) {
-              setStreamingStatus(payload.text);
+            if (eventType === 'status') {
+              // Silent loading: keep clean '...' animation without narrating internal tool calls
             } else if (eventType === 'delta' && payload.text) {
               finalReplyText += payload.text;
               setStreamingStatus('');
@@ -1839,26 +1841,13 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
                   {isUser ? (
                     <p className="text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap break-words">{msg.text}</p>
                   ) : msg.isStreaming && !msg.text ? (
-                    <div className="flex items-center gap-2.5 py-0.5">
-                      <div className="flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '0ms' }} />
-                        <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '150ms' }} />
-                        <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '300ms' }} />
-                      </div>
-                      <span className="text-xs text-cyan-300 font-mono">
-                        {streamingStatus || 'Skywalker processando...'}
-                      </span>
+                    <div className="flex items-center gap-1.5 py-1.5 px-1" aria-label="Carregando resposta">
+                      <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '0ms' }} />
+                      <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '150ms' }} />
+                      <span className="h-2 w-2 rounded-full bg-cyan-400 animate-bounce" style={{ animationDelay: '300ms' }} />
                     </div>
                   ) : (
-                    <>
-                      {renderFormattedText(msg.text)}
-                      {msg.isStreaming && streamingStatus && (
-                        <div className="mt-2 flex items-center gap-2 text-[11px] text-cyan-300 font-mono animate-pulse">
-                          <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
-                          <span>{streamingStatus}</span>
-                        </div>
-                      )}
-                    </>
+                    renderFormattedText(msg.text)
                   )}
 
                   {/* Render generated downloadable reports if any (only when requested) */}
@@ -2353,6 +2342,10 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
         isOpen={isLiveOpen}
         onClose={() => setIsLiveOpen(false)}
         liveData={buildCompactLiveData()}
+        recentHistory={messages
+          .filter((m) => !m.isStreaming && m.text)
+          .slice(-8)
+          .map((m) => ({ role: m.role, text: m.text }))}
         onExecuteLiveAction={handleExecuteLiveAction}
         onCommitTurnToChat={handleCommitLiveTurn}
         showNotification={showNotification}

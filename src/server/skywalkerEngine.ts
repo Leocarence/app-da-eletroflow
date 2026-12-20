@@ -251,12 +251,21 @@ export function buildExecutiveContext(data: AppDataSnapshot): string {
   const caucaoDevolvido = transactions
     .filter((t) => t.type === "caucao_devolvido")
     .reduce((s, t) => s + Number(t.value || 0), 0);
+  const caucaoRetido = transactions
+    .filter(
+      (t) =>
+        t.type === "receita" &&
+        t.category &&
+        (t.category === "Retenção de Caução" || String(t.category).includes("Retenção"))
+    )
+    .reduce((s, t) => s + Number(t.value || 0), 0);
+  const netCaucaoCustody = Math.max(0, caucaoRecebido - caucaoDevolvido - caucaoRetido);
 
   const activeCash =
     data.financials?.currentCash ??
     globalProf.receitas -
       globalProf.despesasTotaisBrutas +
-      (caucaoRecebido - caucaoDevolvido);
+      netCaucaoCustody;
 
   const fleetSummary = vehicles.map((v) => {
     const activeRental = rentals.find(
@@ -331,10 +340,7 @@ export function buildExecutiveContext(data: AppDataSnapshot): string {
     mesAtual: currentMonth,
     caixa: Number(activeCash.toFixed(2)),
     caucaoEmMaos: Number(
-      (
-        data.financials?.activeCaucaoInHand ??
-        Math.max(0, caucaoRecebido - caucaoDevolvido)
-      ).toFixed(2)
+      (data.financials?.activeCaucaoInHand ?? netCaucaoCustody).toFixed(2)
     ),
     resumoGeral: globalProf,
     resumoMesAtual: monthProf,
@@ -1213,8 +1219,10 @@ export async function handleSkywalkerChatStream(
     }
 
     let clientAborted = false;
-    req.on("close", () => {
-      clientAborted = true;
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        clientAborted = true;
+      }
     });
 
     const appData = mergeAppData(liveData || context, getServerCache());
@@ -1275,20 +1283,24 @@ export async function handleSkywalkerChatStream(
       });
     }
 
-    // Up to 4 multi-step tool hops (e.g., query financials -> query acquisitions -> web search -> final synthesis)
-    for (let hop = 0; hop < 4; hop++) {
+    // Up to 6 multi-step tool hops (e.g., query financials -> query contracts -> query expenses -> web search -> final synthesis)
+    const MAX_HOPS = 6;
+    for (let hop = 0; hop < MAX_HOPS; hop++) {
       if (clientAborted) break;
 
+      const isFinalSynthesisHop = hop === MAX_HOPS - 1;
       const requestParams: any = {
         model: "gemini-helium",
         input: currentInput,
         system_instruction: systemInstruction,
-        tools,
         generation_config: {
           thinking_level: thinkingLevel,
         },
         stream: true,
       };
+      if (!isFinalSynthesisHop) {
+        requestParams.tools = tools;
+      }
       if (previousInteractionId) {
         requestParams.previous_interaction_id = previousInteractionId;
       }
@@ -1299,26 +1311,86 @@ export async function handleSkywalkerChatStream(
       let hopInteractionId = "";
       let hopHasStreamedText = false;
 
+      // In Interactions API streaming mode, interaction.completed omits `steps`.
+      // Reconstruct function_call steps, arguments_delta chunks, and url_citation annotations live.
+      const streamedSteps = new Map<
+        number,
+        {
+          type: string;
+          id?: string;
+          name?: string;
+          rawArgsJson: string;
+          initialArgs?: Record<string, any>;
+        }
+      >();
+
       for await (const event of stream) {
         if (clientAborted) break;
 
         if (event.event_type === "interaction.created" && event.interaction?.id) {
           hopInteractionId = event.interaction.id;
+        } else if (event.event_type === "interaction.status_update" && event.interaction_id) {
+          hopInteractionId = event.interaction_id;
         } else if (event.event_type === "step.start") {
-          const stepType = event.step?.type;
+          const step = event.step || {};
+          const stepType = step.type;
+          const idx = typeof event.index === "number" ? event.index : streamedSteps.size;
+          streamedSteps.set(idx, {
+            type: stepType || "",
+            id: step.id,
+            name: step.name,
+            rawArgsJson: "",
+            initialArgs:
+              step.arguments && typeof step.arguments === "object"
+                ? step.arguments
+                : undefined,
+          });
+
           if (stepType === "google_search_call" && wantsStream) {
             sendSse("status", { text: "Pesquisando informações atualizadas na internet..." });
           } else if (stepType === "url_context_call" && wantsStream) {
             sendSse("status", { text: "Lendo conteúdo da página web..." });
-          } else if (stepType === "function_call" && event.step?.name && wantsStream) {
-            sendSse("status", { text: getFriendlyStatusForTool(event.step.name) });
+          } else if (stepType === "function_call" && step.name && wantsStream) {
+            sendSse("status", { text: getFriendlyStatusForTool(step.name) });
           }
         } else if (event.event_type === "step.delta") {
-          if (event.delta?.type === "text" && event.delta.text) {
+          const delta = event.delta || {};
+          const idx = typeof event.index === "number" ? event.index : -1;
+
+          if (delta.type === "text" && delta.text) {
             hopHasStreamedText = true;
-            accumulatedText += event.delta.text;
+            accumulatedText += delta.text;
             if (wantsStream) {
-              sendSse("delta", { text: event.delta.text });
+              sendSse("delta", { text: delta.text });
+            }
+          }
+
+          if (Array.isArray(delta.annotations)) {
+            for (const ann of delta.annotations) {
+              if (ann?.type === "url_citation" && ann.url && !allSourcesMap.has(ann.url)) {
+                allSourcesMap.set(ann.url, {
+                  url: ann.url,
+                  title: ann.title || ann.url,
+                });
+              }
+            }
+          }
+
+          if (delta.type === "arguments_delta" && typeof delta.arguments === "string") {
+            const existing = streamedSteps.get(idx);
+            if (existing) {
+              existing.rawArgsJson += delta.arguments;
+            }
+          } else if (delta.type === "function_call") {
+            const existing = streamedSteps.get(idx);
+            if (existing) {
+              if (delta.id) existing.id = delta.id;
+              if (delta.name) existing.name = delta.name;
+              if (typeof delta.arguments === "string") {
+                existing.rawArgsJson += delta.arguments;
+              } else if (delta.arguments && typeof delta.arguments === "object") {
+                existing.initialArgs = delta.arguments;
+              }
             }
           }
         } else if (event.event_type === "interaction.completed") {
@@ -1331,10 +1403,12 @@ export async function handleSkywalkerChatStream(
 
       if (clientAborted) break;
 
-      const steps: any[] = completedInteraction?.steps || [];
+      const completedSteps: any[] = Array.isArray(completedInteraction?.steps)
+        ? completedInteraction.steps
+        : [];
 
-      // Collect any grounded web citations from this hop
-      for (const src of extractCitationsFromSteps(steps)) {
+      // Collect any grounded web citations from completedSteps (if provided)
+      for (const src of extractCitationsFromSteps(completedSteps)) {
         if (!allSourcesMap.has(src.url)) {
           allSourcesMap.set(src.url, src);
         }
@@ -1348,17 +1422,58 @@ export async function handleSkywalkerChatStream(
         }
       }
 
-      // Inspect function_call steps
-      const functionCalls = steps.filter((s: any) => s?.type === "function_call");
+      // Reconstruct function_call steps from streamed step.start/step.delta + any completedSteps
+      const functionCallsById = new Map<
+        string,
+        { id: string; name: string; arguments: Record<string, any> }
+      >();
+
+      for (const [, entry] of streamedSteps.entries()) {
+        if (entry.type === "function_call" && entry.name) {
+          let parsedArgs: Record<string, any> = entry.initialArgs || {};
+          if (entry.rawArgsJson.trim()) {
+            try {
+              const p = JSON.parse(entry.rawArgsJson);
+              if (p && typeof p === "object") parsedArgs = p;
+            } catch {
+              // Keep initialArgs fallback if partial JSON
+            }
+          }
+          const callId =
+            entry.id || `call_${hop}_${functionCallsById.size}_${Date.now()}`;
+          functionCallsById.set(callId, {
+            id: callId,
+            name: entry.name,
+            arguments: parsedArgs,
+          });
+        }
+      }
+
+      for (const s of completedSteps) {
+        if (s?.type === "function_call" && s.name) {
+          const callId =
+            s.id || `call_${hop}_${functionCallsById.size}_${Date.now()}`;
+          if (!functionCallsById.has(callId)) {
+            functionCallsById.set(callId, {
+              id: callId,
+              name: s.name,
+              arguments:
+                s.arguments && typeof s.arguments === "object" ? s.arguments : {},
+            });
+          }
+        }
+      }
+
+      const functionCalls = Array.from(functionCallsById.values());
       if (functionCalls.length === 0) {
         break; // Final answer complete!
       }
 
-      const serverCalls = functionCalls.filter((fc: any) =>
+      const serverCalls = functionCalls.filter((fc) =>
         SERVER_READ_TOOL_NAMES.has(fc.name)
       );
       const clientCalls = functionCalls.filter(
-        (fc: any) => !SERVER_READ_TOOL_NAMES.has(fc.name)
+        (fc) => !SERVER_READ_TOOL_NAMES.has(fc.name)
       );
 
       // Record client-executed actions
@@ -1411,7 +1526,7 @@ export async function handleSkywalkerChatStream(
 
       // If there were ONLY client calls and no reply text yet, run one fast confirmation hop
       if (clientCalls.length > 0 && !accumulatedText.trim() && hopInteractionId) {
-        const ackSteps = clientCalls.map((cc: any) => ({
+        const ackSteps = clientCalls.map((cc) => ({
           type: "function_result",
           call_id: cc.id,
           name: cc.name,
@@ -1433,7 +1548,7 @@ export async function handleSkywalkerChatStream(
       accumulatedText.trim() ||
       (allClientFunctionCalls.length > 0
         ? "Comando processado com sucesso pelo Skywalker."
-        : "Entendido.");
+        : "Não recebi texto de resposta nesta tentativa. Por favor, envie a pergunta novamente.");
 
     if (wantsStream) {
       if (finalSources.length > 0) {
@@ -1675,6 +1790,23 @@ function getLiveFunctionDeclarations(): FunctionDeclaration[] {
       required: ["confirmationId", "approved"],
     },
   },
+  {
+    name: "salvar_no_chat",
+    description:
+      "Salva uma tabela em Markdown, resumo estruturado ou texto formatado diretamente no histórico do chat do Skywalker para o usuário copiar depois. Use sempre que o usuário pedir por voz uma tabela, lista estruturada, texto ou resumo para copiar.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        titulo: { type: Type.STRING, description: "Título curto opcional" },
+        conteudoMarkdown: {
+          type: Type.STRING,
+          description: "Conteúdo completo formatado em Markdown (tabelas, listas ou texto pronto para copiar)",
+        },
+      },
+      required: ["conteudoMarkdown"],
+    },
+  },
   ];
 }
 
@@ -1828,6 +1960,7 @@ ESTILO DE CONVERSA AO VIVO:
 - SEMPRE priorize os dados reais da Eletroflow abaixo e use as ferramentas de consulta quando precisar de detalhes históricos (extrato, aquisições, rentabilidade, oficinas, contratos).
 - Quando a pergunta exigir informações de mercado, modelos de carros, Tabela FIPE, preços atuais ou dados que não existem no banco da Eletroflow, use primeiro as ferramentas internas (se relevante) e depois chame 'pesquisar_internet' para trazer recomendações atualizadas.
 - REGRA CRÍTICA DE SEGURANÇA PARA ALTERAÇÕES: Você pode consultar dados e pesquisar na web diretamente. Porém, antes de efetivar qualquer escrita (lançar transação, mudar status, atualizar km, programar despesa, cadastrar interessado), a ferramenta retornará um pedido de confirmação pendente: leia o resumo em voz alta com clareza e peça confirmação ao usuário ("Posso confirmar esse lançamento?"). Só quando o usuário confirmar verbalmente, invoque 'confirmar_acao_pendente'.
+- TABELAS, TEXTOS E RESUMOS PARA COPIAR: Sempre que o usuário solicitar uma tabela, lista detalhada, texto ou resumo para consultar ou copiar depois no chat, invoque a ferramenta 'salvar_no_chat' passando o conteúdo completo formatado em Markdown e avise brevemente por voz que já deixou salvo no chat.
 
 RETRATO EXECUTIVO ATUAL DO ELETROFLOW:
 ${executiveJson}${recentTranscript}`;
@@ -1932,6 +2065,27 @@ ${executiveJson}${recentTranscript}`;
                             id: callId,
                             name: callName,
                             response: { result: exec.result },
+                          },
+                        ],
+                      });
+                    } else if (callName === "salvar_no_chat") {
+                      const titulo = String(callArgs.titulo || "").trim();
+                      const md = String(callArgs.conteudoMarkdown || "").trim();
+                      if (md) {
+                        const formatted = titulo ? `### ${titulo}\n\n${md}` : md;
+                        sendClient({ type: "chat_artifact", markdown: formatted });
+                      }
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: callId,
+                            name: callName,
+                            response: {
+                              result: {
+                                status: "saved_to_chat",
+                                message: "Conteúdo formatado salvo no histórico do chat para cópia.",
+                              },
+                            },
                           },
                         ],
                       });
@@ -2172,11 +2326,34 @@ ${executiveJson}${recentTranscript}`;
 const ALLOWED_VOICES = new Set(["Charon", "Zephyr", "Kore", "Puck", "Fenrir"]);
 
 function sanitizeTextForSpeech(text: string): string {
-  return String(text || "")
+  const withoutBlocks = String(text || "")
     .replace(/```[\s\S]*?```/g, " ")
-    .replace(/\|/g, " ")
+    .replace(/^\s*\|?[\s:-]+(?:\|[\s:-]+)+\|?\s*$/gm, "");
+
+  const cleanedLines = withoutBlocks
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return "";
+      if (trimmed.includes("|")) {
+        const cells = trimmed
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => c.trim())
+          .filter(Boolean);
+        return cells.length > 0 ? `${cells.join(", ")}.` : "";
+      }
+      return trimmed;
+    })
+    .filter(Boolean)
+    .join(" ");
+
+  return cleanedLines
     .replace(/[#*_~`>]/g, "")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/,\s*,+/g, ", ")
+    .replace(/\.\s*\./g, ".")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -2369,11 +2546,11 @@ export async function handleSkywalkerVoiceTurn(
       ? `\nAÇÃO PENDENTE DE CONFIRMAÇÃO DO USUÁRIO:\n- confirmationId: "${pendingConfirmation.id}"\n- resumo: "${pendingConfirmation.summary}"\nSe o usuário confirmar ("sim", "pode confirmar", "confirma", "manda ver"), chame confirmar_acao_pendente com approved=true. Se recusar ("não", "cancela"), chame com approved=false.`
       : "";
 
-    const voiceSystemInstruction = `Você é o Skywalker, Gestor Executivo de IA da Eletroflow, em uma CONVERSA POR VOZ AO VIVO em Português do Brasil.
-REGRAS DE RESPOSTA FALADA:
+    const voiceSystemInstruction = `Você é o Skywalker, Gestor Executivo de IA da Eletroflow, em uma CONVERSA POR VOZ AO VIVO em Português do Brasil (cujo histórico completo fica salvo no chat escrito do app).
+REGRAS DE RESPOSTA:
 - Fale de forma natural, fluida, direta e executiva — como um diretor financeiro conversando com o sócio no celular.
-- Seja conciso (normalmente 2 a 5 frases objetivas), a menos que o usuário peça detalhes extensos.
-- NUNCA use Markdown (sem asteriscos, sem tabelas com pipes, sem hashtags, sem listas com hífen). Fale números e valores naturalmente em reais (ex: "nove mil novecentos e quinze reais").
+- Para perguntas comuns por voz, seja conciso (2 a 5 frases objetivas) e evite símbolos de Markdown.
+- EXCEÇÃO IMPORTANTE (TABELAS, TEXTOS E RESUMOS PARA COPIAR): Se o usuário pedir explicitamente uma tabela, lista detalhada, texto ou resumo para copiar/consultar no chat, forneça a tabela completa em Markdown ou o texto estruturado (pois ele ficará salvo exatamente assim no chat para cópia, enquanto o áudio lerá o conteúdo de forma limpa).
 - Priorize sempre os dados reais do Eletroflow abaixo e use as ferramentas de consulta para extratos, manutenções, despesas futuras, contratos ou rentabilidade.
 - Use Google Search quando a pergunta pedir dados externos (modelos de carros, Tabela FIPE, mercado, preços atuais).
 - Antes de efetivar qualquer escrita (lançar transação, alterar status, atualizar km, programar despesa, cadastrar interessado), a ferramenta criará uma confirmação pendente: leia o resumo em voz alta e peça confirmação ao usuário.${pendingHint}
@@ -2542,7 +2719,8 @@ ${executiveSnapshot}`;
       currentInput = toolResultSteps;
     }
 
-    const spokenReply = sanitizeTextForSpeech(replyText || "Entendido. Como posso ajudar agora?");
+    const rawReply = (replyText || "").trim() || "Como posso ajudar agora?";
+    const spokenReply = sanitizeTextForSpeech(rawReply);
 
     // FAST STAGE 2: REASON ONLY (~2-4s, skips TTS here so client shows answer immediately & calls stage:'speak')
     if (stage === "reason") {
@@ -2550,6 +2728,7 @@ ${executiveSnapshot}`;
         silent: false,
         userText,
         replyText: spokenReply,
+        chatText: rawReply,
         audioBase64: null,
         audioMimeType: "audio/wav",
         sources: Array.from(sourcesMap.values()),
@@ -2566,6 +2745,7 @@ ${executiveSnapshot}`;
       silent: false,
       userText,
       replyText: spokenReply,
+      chatText: rawReply,
       audioBase64: ttsAudioBase64,
       audioMimeType: "audio/wav",
       sources: Array.from(sourcesMap.values()),
