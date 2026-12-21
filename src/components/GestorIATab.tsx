@@ -1639,8 +1639,17 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
         : 'Por favor, analise minuciosamente os arquivos/documentos anexados e processe as informações no sistema.';
 
       const cleanHistory = messages
-        .filter((m) => !m.isStreaming && m.text && m.id !== 'msg_welcome')
-        .slice(-16)
+        .filter(
+          (m) =>
+            !m.isStreaming &&
+            m.text &&
+            m.id !== 'msg_welcome' &&
+            !m.text.startsWith('Não recebi texto de resposta nesta tentativa') &&
+            !m.text.startsWith('Os servidores de IA retornaram uma resposta vazia') &&
+            !m.text.startsWith('O Skywalker encontrou uma instabilidade') &&
+            !m.text.startsWith('A chave da API Gemini')
+        )
+        .slice(-14)
         .map((m) => ({ role: m.role, text: m.text }));
 
       const res = await fetch('/api/gestor-ia/chat', {
@@ -1687,81 +1696,118 @@ export const GestorIATab: React.FC<GestorIATabProps> = ({
         }, 75);
       };
 
+      let timedOutByClient = false;
+      let inactivityTimer: number | null = null;
+      const resetInactivityTimer = () => {
+        if (inactivityTimer !== null) window.clearTimeout(inactivityTimer);
+        inactivityTimer = window.setTimeout(() => {
+          timedOutByClient = true;
+          controller.abort();
+        }, 55000);
+      };
+      const clearInactivityTimer = () => {
+        if (inactivityTimer !== null) {
+          window.clearTimeout(inactivityTimer);
+          inactivityTimer = null;
+        }
+      };
+
       const contentType = res.headers.get('content-type') || '';
 
-      if (contentType.includes('text/event-stream') && res.body) {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-
-          let sepIdx = buffer.indexOf('\n\n');
-          while (sepIdx !== -1) {
-            const rawEvent = buffer.slice(0, sepIdx);
-            buffer = buffer.slice(sepIdx + 2);
-            sepIdx = buffer.indexOf('\n\n');
-
-            let eventType = 'message';
-            let dataStr = '';
-            for (const line of rawEvent.split('\n')) {
-              if (line.startsWith('event:')) {
-                eventType = line.slice(6).trim();
-              } else if (line.startsWith('data:')) {
-                dataStr += line.slice(5).trim();
-              }
-            }
-            if (!dataStr) continue;
-
-            let payload: any;
-            try {
-              payload = JSON.parse(dataStr);
-            } catch {
-              continue;
-            }
-
-            if (eventType === 'status') {
-              // Silent loading: keep clean '...' animation only
-            } else if (eventType === 'delta' && payload.text) {
-              finalReplyText += payload.text;
-              scheduleStreamTextFlush();
-            } else if (eventType === 'sources' && Array.isArray(payload.sources)) {
-              finalSources = payload.sources;
-            } else if (eventType === 'actions' && Array.isArray(payload.functionCalls)) {
-              finalFunctionCalls = payload.functionCalls;
-            } else if (eventType === 'done') {
-              clearStreamFlushTimer();
-              if (payload.reply && !finalReplyText) {
-                finalReplyText = payload.reply;
-              }
-              if (Array.isArray(payload.functionCalls) && finalFunctionCalls.length === 0) {
-                finalFunctionCalls = payload.functionCalls;
-              }
-              if (Array.isArray(payload.sources) && finalSources.length === 0) {
-                finalSources = payload.sources;
-              }
-            } else if (eventType === 'error') {
-              clearStreamFlushTimer();
-              throw new Error(payload.message || 'Erro no processamento da resposta.');
-            }
+      const processRawSseBlock = (rawEvent: string) => {
+        let eventType = 'message';
+        let dataStr = '';
+        for (const line of rawEvent.split('\n')) {
+          if (line.startsWith('event:')) {
+            eventType = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataStr += line.slice(5).trim();
           }
         }
-        clearStreamFlushTimer();
-      } else {
-        const data = await res.json();
-        finalReplyText = data.reply || 'Operação processada.';
-        finalFunctionCalls = data.functionCalls || [];
-        finalSources = data.sources || [];
+        if (!dataStr) return;
+
+        let payload: any;
+        try {
+          payload = JSON.parse(dataStr);
+        } catch {
+          return;
+        }
+
+        if (eventType === 'status') {
+          // Silent loading: keep clean '...' animation only
+        } else if (eventType === 'delta' && payload.text) {
+          finalReplyText += payload.text;
+          scheduleStreamTextFlush();
+        } else if (eventType === 'sources' && Array.isArray(payload.sources)) {
+          finalSources = payload.sources;
+        } else if (eventType === 'actions' && Array.isArray(payload.functionCalls)) {
+          finalFunctionCalls = payload.functionCalls;
+        } else if (eventType === 'done') {
+          clearStreamFlushTimer();
+          if (payload.reply && !finalReplyText) {
+            finalReplyText = payload.reply;
+          }
+          if (Array.isArray(payload.functionCalls) && finalFunctionCalls.length === 0) {
+            finalFunctionCalls = payload.functionCalls;
+          }
+          if (Array.isArray(payload.sources) && finalSources.length === 0) {
+            finalSources = payload.sources;
+          }
+        } else if (eventType === 'error') {
+          clearStreamFlushTimer();
+          throw new Error(payload.message || 'Erro no processamento da resposta.');
+        }
+      };
+
+      try {
+        if (contentType.includes('text/event-stream') && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+          resetInactivityTimer();
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            resetInactivityTimer();
+            buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+            let sepIdx = buffer.indexOf('\n\n');
+            while (sepIdx !== -1) {
+              const rawEvent = buffer.slice(0, sepIdx);
+              buffer = buffer.slice(sepIdx + 2);
+              sepIdx = buffer.indexOf('\n\n');
+              processRawSseBlock(rawEvent);
+            }
+          }
+          // Flush any trailing bytes/event left without final double newline
+          buffer += decoder.decode().replace(/\r\n/g, '\n');
+          if (buffer.trim()) {
+            processRawSseBlock(buffer.trim());
+          }
+          clearStreamFlushTimer();
+        } else {
+          const data = await res.json();
+          finalReplyText = data.reply || 'Operação processada.';
+          finalFunctionCalls = data.functionCalls || [];
+          finalSources = data.sources || [];
+        }
+      } catch (streamReadErr: any) {
+        if (timedOutByClient) {
+          throw new Error(
+            'A resposta demorou mais do que o limite permitido. Tente enviar a pergunta novamente.'
+          );
+        }
+        throw streamReadErr;
+      } finally {
+        clearInactivityTimer();
       }
 
       if (!finalReplyText.trim()) {
         finalReplyText =
           finalFunctionCalls.length > 0
             ? 'Comando processado com sucesso pelo Skywalker.'
-            : 'Entendido.';
+            : 'Os servidores de IA não retornaram texto nesta tentativa. Por favor, tente novamente.';
       }
 
       let actionsExecuted: Array<{ type: string; description: string; targetTab?: any }> = [];

@@ -41,66 +41,359 @@ export interface WebSourceCitation {
   url: string;
 }
 
-// Module-scope shared Gemini clients (never instantiated per request)
-let cachedApiKey = "";
-let sharedAi: GoogleGenAI | null = null;
-let sharedLiveAi: GoogleGenAI | null = null;
-let sharedAudioAi: GoogleGenAI | null = null;
+// Module-scope shared Gemini clients with automatic multi-key failover & model fallback
+interface GeminiClientBundle {
+  key: string;
+  label: string;
+  ai: GoogleGenAI;
+  liveAi: GoogleGenAI;
+  audioAi: GoogleGenAI;
+}
 
-function resolveApiKey(): string {
-  const raw =
-    process.env.GEMINI_API_KEY ||
-    process.env.API_KEY ||
-    process.env.VITE_GEMINI_API_KEY ||
-    "";
-  const key = typeof raw === "string" ? raw.trim() : "";
-  if (!key || key === "MY_GEMINI_API_KEY") return "";
-  return key;
+const PRIMARY_TEXT_MODEL = "gemini-helium";
+const FALLBACK_TEXT_MODEL = "gemini-3.5-flash-lite";
+const KEY_COOLDOWN_MS = 2 * 60 * 1000; // 2 min cooldown on keys returning 402/429/401/403
+const MODEL_DAILY_COOLDOWN_MS = 30 * 60 * 1000; // 30 min cooldown when a model hits daily Free-Tier RPD cap
+const MODEL_TRANSIENT_COOLDOWN_MS = 60 * 1000; // 60s cooldown on transient RPM 429 or 503
+const GOOGLE_SEARCH_COOLDOWN_MS = 10 * 60 * 1000; // 10 min cooldown when google_search grounding has 0 free-tier quota
+const HOP_TIMEOUT_MS = 28_000; // Hard cap per Gemini hop so requests never hang indefinitely
+
+const clientBundles = new Map<string, GeminiClientBundle>();
+const keyCooldownUntil = new Map<string, number>();
+const modelCooldownUntil = new Map<string, number>();
+const googleSearchBlockedUntil = new Map<string, number>();
+let preferredWorkingKey = "";
+
+const API_KEY_ENV_PRIORITY: ReadonlyArray<string> = [
+  "GEMINI_API_KEY",
+  "GEMINI_API_KEY_PRIMARY",
+  "GEMINI_API_KEY_FALLBACK",
+  "GEMINI_API_KEY_2",
+  "API_KEY",
+  "VITE_GEMINI_API_KEY",
+];
+
+function resolveApiKeyPool(): Array<{ key: string; label: string }> {
+  const seen = new Set<string>();
+  const pool: Array<{ key: string; label: string }> = [];
+  for (const envName of API_KEY_ENV_PRIORITY) {
+    const raw = process.env[envName];
+    const key = typeof raw === "string" ? raw.trim() : "";
+    if (!key || key === "MY_GEMINI_API_KEY" || seen.has(key)) continue;
+    seen.add(key);
+    pool.push({ key, label: envName });
+  }
+  return pool;
+}
+
+function getOrCreateBundle(entry: { key: string; label: string }): GeminiClientBundle {
+  const existing = clientBundles.get(entry.key);
+  if (existing) {
+    existing.label = entry.label;
+    return existing;
+  }
+  const httpOptions = {
+    headers: {
+      "User-Agent": "aistudio-build",
+    },
+  };
+  const bundle: GeminiClientBundle = {
+    key: entry.key,
+    label: entry.label,
+    ai: new GoogleGenAI({ apiKey: entry.key, httpOptions }),
+    liveAi: new GoogleGenAI({ apiKey: entry.key, apiVersion: "v1beta", httpOptions }),
+    audioAi: new GoogleGenAI({ apiKey: entry.key, apiVersion: "v1beta", httpOptions }),
+  };
+  clientBundles.set(entry.key, bundle);
+  return bundle;
+}
+
+function getOrderedClientBundles(): GeminiClientBundle[] {
+  const pool = resolveApiKeyPool();
+  if (pool.length === 0) return [];
+  const now = Date.now();
+  const activePoolKeys = new Set(pool.map((p) => p.key));
+
+  for (const cachedKey of clientBundles.keys()) {
+    if (!activePoolKeys.has(cachedKey)) {
+      clientBundles.delete(cachedKey);
+      keyCooldownUntil.delete(cachedKey);
+      googleSearchBlockedUntil.delete(cachedKey);
+      for (const mk of modelCooldownUntil.keys()) {
+        if (mk.startsWith(`${cachedKey}:`)) modelCooldownUntil.delete(mk);
+      }
+      if (preferredWorkingKey === cachedKey) preferredWorkingKey = "";
+    }
+  }
+
+  const healthy: GeminiClientBundle[] = [];
+  const cooledDown: Array<{ bundle: GeminiClientBundle; until: number }> = [];
+
+  for (const entry of pool) {
+    const bundle = getOrCreateBundle(entry);
+    const until = keyCooldownUntil.get(entry.key) || 0;
+    if (until > now) {
+      cooledDown.push({ bundle, until });
+    } else {
+      if (until > 0) keyCooldownUntil.delete(entry.key);
+      healthy.push(bundle);
+    }
+  }
+
+  if (preferredWorkingKey) {
+    const idx = healthy.findIndex((b) => b.key === preferredWorkingKey);
+    if (idx > 0) {
+      const [pref] = healthy.splice(idx, 1);
+      healthy.unshift(pref);
+    }
+  }
+
+  cooledDown.sort((a, b) => a.until - b.until);
+  return [...healthy, ...cooledDown.map((c) => c.bundle)];
+}
+
+function classifyGeminiError(err: any): {
+  status: number;
+  isBillingOrCredits: boolean;
+  isQuota: boolean;
+  isDailyQuota: boolean;
+  isCapacity: boolean;
+  isAuth: boolean;
+  isTimeout: boolean;
+  isKeyFailoverEligible: boolean;
+} {
+  const msg = String(err?.message || err || "");
+  const lower = msg.toLowerCase();
+  const status = Number(err?.status || err?.statusCode || err?.code || 0);
+  const isBillingOrCredits =
+    status === 402 ||
+    msg.includes("402") ||
+    lower.includes("prepayment credits are depleted") ||
+    lower.includes("billing");
+  const isQuota =
+    status === 429 ||
+    msg.includes("RESOURCE_EXHAUSTED") ||
+    msg.includes("429") ||
+    lower.includes("exceeded your current quota") ||
+    lower.includes("too_many_requests") ||
+    lower.includes("rate limit exceeded");
+  const isDailyQuota =
+    isQuota &&
+    (lower.includes("per day") ||
+      lower.includes("requests per day") ||
+      lower.includes("rpd"));
+  const isCapacity =
+    status === 503 ||
+    msg.includes("503") ||
+    lower.includes("high demand") ||
+    msg.includes("UNAVAILABLE") ||
+    lower.includes("overloaded");
+  const isAuth =
+    status === 401 ||
+    status === 403 ||
+    msg.includes("API key not valid") ||
+    msg.includes("API_KEY_INVALID") ||
+    msg.includes("PERMISSION_DENIED");
+  const isTimeout =
+    err?.name === "TimeoutError" ||
+    err?.name === "AbortError" ||
+    lower.includes("timed out") ||
+    lower.includes("timeout");
+  return {
+    status,
+    isBillingOrCredits,
+    isQuota,
+    isDailyQuota,
+    isCapacity,
+    isAuth,
+    isTimeout,
+    isKeyFailoverEligible: isBillingOrCredits || isQuota || isAuth,
+  };
+}
+
+function formatFriendlyGeminiError(err: any, fallbackMessage: string): string {
+  const info = classifyGeminiError(err);
+  const keyCount = resolveApiKeyPool().length;
+  const multiHint =
+    keyCount > 1
+      ? ` Todas as ${keyCount} chaves configuradas foram testadas automaticamente.`
+      : "";
+
+  if (info.isBillingOrCredits) {
+    return `A chave da API Gemini ativa está bloqueada por créditos pré-pagos esgotados (erro 402).${multiHint} Regularize o faturamento do projeto da chave em aistudio.google.com/projects ou atualize a chave em Settings > Secrets.`;
+  }
+  if (info.isQuota) {
+    return `Limite temporário da conta gratuita da API Gemini atingido (erro 429).${multiHint} Aguarde alguns segundos e envie novamente.`;
+  }
+  if (info.isCapacity || info.isTimeout) {
+    return "Os servidores de inteligência artificial demoraram mais que o esperado ou estão com alta demanda momentânea. Envie novamente em alguns segundos.";
+  }
+  if (info.isAuth) {
+    return `Chave da API do Gemini inválida ou sem permissão.${multiHint} Verifique GEMINI_API_KEY em Settings > Secrets.`;
+  }
+  return fallbackMessage;
+}
+
+function isModelCooledDown(bundleKey: string, model: string): boolean {
+  const until = modelCooldownUntil.get(`${bundleKey}:${model}`) || 0;
+  if (until > Date.now()) return true;
+  if (until > 0) modelCooldownUntil.delete(`${bundleKey}:${model}`);
+  return false;
+}
+
+function markModelCooldown(bundleKey: string, model: string, isDaily: boolean): void {
+  const duration = isDaily ? MODEL_DAILY_COOLDOWN_MS : MODEL_TRANSIENT_COOLDOWN_MS;
+  modelCooldownUntil.set(`${bundleKey}:${model}`, Date.now() + duration);
+}
+
+function getEffectiveThinkingLevel(model: string, mode: "fast" | "deep"): string {
+  if (model === FALLBACK_TEXT_MODEL) {
+    return mode === "deep" ? "low" : "minimal";
+  }
+  return mode === "deep" ? "medium" : "low";
+}
+
+function createTimeoutOpts(timeoutMs = HOP_TIMEOUT_MS): Record<string, any> {
+  const opts: Record<string, any> = {
+    maxRetries: 0,
+    timeout: timeoutMs,
+  };
+  if (typeof AbortSignal !== "undefined" && typeof (AbortSignal as any).timeout === "function") {
+    opts.fetchOptions = { signal: (AbortSignal as any).timeout(timeoutMs) };
+  }
+  return opts;
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function executeWithKeyFailover<T>(
+  operation: (bundle: GeminiClientBundle) => Promise<T>
+): Promise<{ result: T; bundle: GeminiClientBundle }> {
+  const bundles = getOrderedClientBundles();
+  if (bundles.length === 0) {
+    throw new Error("GEMINI_API_KEY_MISSING");
+  }
+
+  let lastError: any = null;
+  for (let i = 0; i < bundles.length; i++) {
+    const bundle = bundles[i];
+    try {
+      const result = await operation(bundle);
+      preferredWorkingKey = bundle.key;
+      keyCooldownUntil.delete(bundle.key);
+      return { result, bundle };
+    } catch (err: any) {
+      lastError = err;
+      const info = classifyGeminiError(err);
+      if (info.isKeyFailoverEligible) {
+        keyCooldownUntil.set(bundle.key, Date.now() + KEY_COOLDOWN_MS);
+        if (preferredWorkingKey === bundle.key) preferredWorkingKey = "";
+        if (i < bundles.length - 1) {
+          console.warn(
+            `[Skywalker Failover] Chave ${bundle.label} indisponível (status=${info.status || "err"}), tentando próxima chave (${bundles[i + 1].label}).`
+          );
+          continue;
+        }
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
+async function createInteractionWithModelFallback(
+  bundle: GeminiClientBundle,
+  params: Record<string, any>,
+  mode: "fast" | "deep" = "fast",
+  timeoutMs = HOP_TIMEOUT_MS
+): Promise<{ response: any; modelUsed: string }> {
+  // On Free Tier, gemini-helium is capped at 20 req/day while gemini-3.5-flash-lite is fast (3-7s)
+  // with much higher daily quota. Route 'fast' mode to gemini-3.5-flash-lite first (fallback: gemini-helium)
+  // and 'deep' mode to gemini-helium first (fallback: gemini-3.5-flash-lite), respecting cooldowns.
+  const preferredOrder =
+    mode === "deep"
+      ? [PRIMARY_TEXT_MODEL, FALLBACK_TEXT_MODEL]
+      : [FALLBACK_TEXT_MODEL, PRIMARY_TEXT_MODEL];
+
+  const healthyModels = preferredOrder.filter((m) => !isModelCooledDown(bundle.key, m));
+  const cooledModels = preferredOrder.filter((m) => isModelCooledDown(bundle.key, m));
+  const candidates = [...healthyModels, ...cooledModels];
+
+  const perAttemptTimeout = mode === "deep" ? Math.min(timeoutMs, 24_000) : Math.min(timeoutMs, 18_000);
+
+  let lastError: any = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    const effectiveThinking = getEffectiveThinkingLevel(model, mode);
+    const attemptParams: Record<string, any> = {
+      ...params,
+      model,
+      generation_config: {
+        ...(params.generation_config || {}),
+        thinking_level: effectiveThinking,
+      },
+    };
+
+    const maxAttempts = 2;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const response = await bundle.ai.interactions.create(
+          attemptParams as any,
+          createTimeoutOpts(perAttemptTimeout) as any
+        );
+        modelCooldownUntil.delete(`${bundle.key}:${model}`);
+        return { response, modelUsed: model };
+      } catch (err: any) {
+        lastError = err;
+        const info = classifyGeminiError(err);
+
+        // 402 billing or 401/403 auth affects all models on this key — abort immediately so key failover can rotate
+        if (info.isBillingOrCredits || info.isAuth) {
+          throw err;
+        }
+
+        // Transient 503 on this model: retry once after short backoff before trying next model
+        if (info.isCapacity && attempt === 0) {
+          console.warn(
+            `[Skywalker Retry] ${model} retornou 503 (alta demanda); nova tentativa rápida...`
+          );
+          await sleepMs(800);
+          continue;
+        }
+
+        if (info.isQuota || info.isCapacity || info.isTimeout) {
+          markModelCooldown(bundle.key, model, info.isDailyQuota);
+          if (i < candidates.length - 1) {
+            console.warn(
+              `[Skywalker Model Fallback] ${model} indisponível (${info.status || err?.name || "err"}), alternando para ${candidates[i + 1]}.`
+            );
+          }
+          break;
+        }
+
+        throw err;
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 export function getAiClient(): GoogleGenAI | null {
-  const apiKey = resolveApiKey();
-  if (!apiKey) return null;
-  if (!sharedAi || cachedApiKey !== apiKey) {
-    cachedApiKey = apiKey;
-    sharedAi = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
-      },
-    });
-    sharedLiveAi = new GoogleGenAI({
-      apiKey,
-      apiVersion: "v1beta",
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
-      },
-    });
-    sharedAudioAi = new GoogleGenAI({
-      apiKey,
-      apiVersion: "v1beta",
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
-      },
-    });
-  }
-  return sharedAi;
+  const bundles = getOrderedClientBundles();
+  return bundles.length > 0 ? bundles[0].ai : null;
 }
 
 export function getLiveAiClient(): GoogleGenAI | null {
-  getAiClient();
-  return sharedLiveAi;
+  const bundles = getOrderedClientBundles();
+  return bundles.length > 0 ? bundles[0].liveAi : null;
 }
 
 export function getAudioAiClient(): GoogleGenAI | null {
-  getAiClient();
-  return sharedAudioAi;
+  const bundles = getOrderedClientBundles();
+  return bundles.length > 0 ? bundles[0].audioAi : null;
 }
 
 function getBrasiliaDateStrServer(): string {
@@ -323,17 +616,81 @@ export function buildExecutiveContext(data: AppDataSnapshot): string {
     });
 
   const futureSummary = futureExpenses.map((fe) => {
-    const pending = (fe.installments || []).filter(
-      (i: any) => i.status === "pending"
-    );
+    const pending = (fe.installments || [])
+      .filter((i: any) => i.status === "pending")
+      .sort((a: any, b: any) => String(a.dueDate || "").localeCompare(String(b.dueDate || "")));
+    const veh = fe.vehicleId ? vehicles.find((v) => v.id === fe.vehicleId) : null;
     return {
       desc: fe.description,
       cat: fe.category,
+      placa: veh?.plate || null,
       parcela: fe.value,
       pendentes: pending.length,
       proxVenc: pending[0]?.dueDate || null,
+      proximas6: pending.slice(0, 6).map((i: any) => ({
+        n: i.number,
+        venc: i.dueDate,
+        val: Number(i.value ?? fe.value ?? 0),
+      })),
     };
   });
+
+  // Compact monthly rollups for the last 6 months + last 40 transactions & 15 maintenances
+  // so 95% of queries answer in 1 single API call (saving Free-Tier quota & eliminating multi-hop stalls)
+  const sortedTx = [...transactions].sort((a, b) =>
+    String(b.date || "").localeCompare(String(a.date || ""))
+  );
+  const vehPlateById = new Map<string, string>();
+  for (const v of vehicles) {
+    if (v.id && v.plate) vehPlateById.set(v.id, v.plate);
+  }
+
+  const monthBuckets = new Map<
+    string,
+    { mes: string; receitas: number; financiamento: number; manutencao: number; outrasDesp: number; aquisicoes: number }
+  >();
+  for (const t of sortedTx) {
+    const m = String(t.date || "").slice(0, 7);
+    if (!m || m.length < 7) continue;
+    let b = monthBuckets.get(m);
+    if (!b) {
+      b = { mes: m, receitas: 0, financiamento: 0, manutencao: 0, outrasDesp: 0, aquisicoes: 0 };
+      monthBuckets.set(m, b);
+    }
+    const val = Number(t.value || 0);
+    if (t.type === "receita") b.receitas += val;
+    else if (t.type === "despesa") {
+      if (isOccasionalAcquisitionTransaction(t)) b.aquisicoes += val;
+      else if (isFinancingTransaction(t)) b.financiamento += val;
+      else if (isMaintenanceTransaction(t)) b.manutencao += val;
+      else b.outrasDesp += val;
+    }
+  }
+  const resumoMensal6m = Array.from(monthBuckets.values())
+    .sort((a, b) => b.mes.localeCompare(a.mes))
+    .slice(0, 6)
+    .map((b) => ({
+      mes: b.mes,
+      rec: Number(b.receitas.toFixed(2)),
+      fin: Number(b.financiamento.toFixed(2)),
+      manut: Number(b.manutencao.toFixed(2)),
+      out: Number(b.outrasDesp.toFixed(2)),
+      aquis: Number(b.aquisicoes.toFixed(2)),
+      liq: Number((b.receitas - b.financiamento - b.manutencao - b.outrasDesp).toFixed(2)),
+    }));
+
+  const ultimas40Transacoes = sortedTx.slice(0, 40).map((t) => {
+    const p = (t.vehicleId && vehPlateById.get(t.vehicleId)) || "";
+    return `${t.date}|${t.type}|${t.category || ""}|${String(t.description || "").slice(0, 65)}|${p}|${Number(t.value || 0).toFixed(2)}`;
+  });
+
+  const ultimas15Manutencoes = sortedTx
+    .filter((t) => isMaintenanceTransaction(t))
+    .slice(0, 15)
+    .map((t) => {
+      const p = (t.vehicleId && vehPlateById.get(t.vehicleId)) || "";
+      return `${t.date}|${p}|${String(t.description || "").slice(0, 65)}|${Number(t.value || 0).toFixed(2)}`;
+    });
 
   const summaryObj = {
     hoje: today,
@@ -344,10 +701,13 @@ export function buildExecutiveContext(data: AppDataSnapshot): string {
     ),
     resumoGeral: globalProf,
     resumoMesAtual: monthProf,
+    resumoMensal6m,
     frota: fleetSummary,
     contratosAtivos: activeRentalsSummary,
     totalContratosHistoricos: rentals.length,
     despesasFuturas: futureSummary,
+    ultimas40Transacoes,
+    ultimas15Manutencoes,
     filaInteressados: {
       total: leads.length,
       docsAprovados: leads.filter((l: any) => l.docApproved).length,
@@ -357,7 +717,7 @@ export function buildExecutiveContext(data: AppDataSnapshot): string {
       : null,
   };
 
-  // Minified JSON (no pretty indentation!) to keep token count tiny and latency minimal
+  // Minified JSON (no pretty indentation!) to keep token count compact and latency minimal
   return JSON.stringify(summaryObj);
 }
 
@@ -410,21 +770,62 @@ export function getFriendlyStatusForTool(toolName: string): string {
 async function runWebSearchHelper(
   query: string
 ): Promise<{ resumo: string; fontes: WebSourceCitation[] }> {
-  const ai = getAiClient();
-  if (!ai) {
+  const bundles = getOrderedClientBundles();
+  if (bundles.length === 0) {
     return {
       resumo: "API do Gemini não configurada para pesquisa web.",
       fontes: [],
     };
   }
 
-  const interaction: any = await ai.interactions.create({
-    model: "gemini-helium",
-    input: `Pesquise na internet informações atuais, precisas e voltadas ao mercado brasileiro para responder de forma objetiva e fundamentada: ${query}`,
-    tools: [{ type: "google_search" }],
-    generation_config: { thinking_level: "low" },
-    store: false,
-  });
+  const now = Date.now();
+  const eligibleBundles = bundles.filter(
+    (b) => (googleSearchBlockedUntil.get(b.key) || 0) <= now
+  );
+
+  if (eligibleBundles.length === 0) {
+    return {
+      resumo:
+        "A pesquisa ao vivo no Google (google_search) não tem cota ativa no plano gratuito da chave API atual. Responda normalmente usando os dados reais do Eletroflow e seu conhecimento geral, avisando brevemente caso algum dado de mercado externo precise de verificação manual.",
+      fontes: [],
+    };
+  }
+
+  let interaction: any = null;
+  for (const bundle of eligibleBundles) {
+    try {
+      interaction = await bundle.ai.interactions.create(
+        {
+          model: PRIMARY_TEXT_MODEL,
+          input: `Pesquise na internet informações atuais, precisas e voltadas ao mercado brasileiro para responder de forma objetiva e fundamentada: ${query}`,
+          tools: [{ type: "google_search" }],
+          generation_config: { thinking_level: "low" },
+          store: false,
+        } as any,
+        { maxRetries: 0 } as any
+      );
+      googleSearchBlockedUntil.delete(bundle.key);
+      break;
+    } catch (err: any) {
+      const info = classifyGeminiError(err);
+      if (info.isQuota || info.isBillingOrCredits || info.isAuth) {
+        googleSearchBlockedUntil.set(bundle.key, Date.now() + GOOGLE_SEARCH_COOLDOWN_MS);
+        console.warn(
+          `[Skywalker WebSearch] google_search indisponível na chave ${bundle.label} (status=${info.status || "err"}); operando sem crash no plano gratuito.`
+        );
+        continue;
+      }
+      console.warn("[Skywalker WebSearch Warning]:", err?.message || err);
+    }
+  }
+
+  if (!interaction) {
+    return {
+      resumo:
+        "A pesquisa ao vivo no Google (google_search) não está liberada no plano gratuito da chave API atual. Responda usando os dados reais do Eletroflow e seu conhecimento geral, informando de forma curta que valores externos de mercado podem variar.",
+      fontes: [],
+    };
+  }
 
   const fontes: WebSourceCitation[] = [];
   const seen = new Set<string>();
@@ -1080,6 +1481,23 @@ const INTERACTION_FUNCTION_TOOLS: any[] = [
   },
 ];
 
+const INTERACTION_WEB_SEARCH_TOOL: any = {
+  type: "function",
+  name: "pesquisar_internet",
+  description:
+    "Pesquisa informações atualizadas na internet (Tabela FIPE, preços de veículos no Brasil, autonomia, seguro, taxas, mercado, notícias). Use APENAS quando a pergunta exigir dados externos que não existem no banco de dados interno do Eletroflow.",
+  parameters: {
+    type: "object",
+    properties: {
+      consulta: {
+        type: "string",
+        description: "Termo objetivo de pesquisa na web em Português",
+      },
+    },
+    required: ["consulta"],
+  },
+};
+
 function buildTextSystemInstruction(
   executiveSnapshotJson: string,
   webSearchEnabled: boolean,
@@ -1089,13 +1507,13 @@ function buildTextSystemInstruction(
 Saudação inicial: "Skywalker ao seu comando! Pronto para trabalhar!"
 
 HIERARQUIA DE DADOS E PESQUISA NA INTERNET:
-1. PRIORIDADE ABSOLUTA AOS DADOS DO APP: Sempre responda com base nos dados reais do Eletroflow (retrato executivo abaixo + ferramentas de consulta sob demanda como consultar_extrato_transacoes, consultar_manutencoes_veiculo, consultar_despesas_futuras, consultar_contratos_e_leads e consultar_rentabilidade_negocio). NUNCA invente números internos.
+1. PRIORIDADE ABSOLUTA AOS DADOS DO APP (RESPOSTA DIRETA EM 1 TURNO): O retrato executivo abaixo JÁ CONTÉM caixa, cauções, resumo dos últimos 6 meses, frota completa, contratos ativos, despesas futuras com as próximas 6 parcelas de cada conta, últimas 40 transações e últimas 15 manutenções. Responda DIRETAMENTE usando esses dados sempre que eles já forem suficientes (sem chamar ferramentas de leitura à toa). Só invoque consultar_extrato_transacoes, consultar_manutencoes_veiculo, consultar_despesas_futuras, consultar_contratos_e_leads ou consultar_rentabilidade_negocio se o usuário pedir registros mais antigos ou detalhes que não estejam no retrato executivo. NUNCA invente números internos.
 2. PESQUISA NA INTERNET (${webSearchEnabled ? "ATIVADA EM MODO INTELIGENTE" : "DESATIVADA PELO USUÁRIO"}):
 ${
   webSearchEnabled
-    ? `   - Você tem acesso à pesquisa ao vivo no Google (google_search) e leitura de links (url_context).
-   - Para perguntas 100% internas (ex: saldo, extratos, contratos, oficinas, simulações de fluxo de caixa, tabelas e ajustes de números), use APENAS os dados do app e o histórico da conversa para responder com precisão e velocidade.
-   - Para perguntas híbridas ou externas que o banco de dados não possui (ex: Tabela FIPE, preços atualizados de veículos no Brasil, autonomia, consumo, seguro, taxas de juros, notícias ou links), PRIMEIRO consulte os dados da Eletroflow nas ferramentas internas e DEPOIS pesquise na internet para cruzar o mercado real com a capacidade financeira da empresa.`
+    ? `   - Você tem acesso à ferramenta 'pesquisar_internet' e leitura de links (url_context).
+   - Para perguntas 100% internas (ex: saldo, extratos, contratos, oficinas, simulações de fluxo de caixa, tabelas e ajustes de números), use APENAS os dados do app e o histórico da conversa para responder com precisão e velocidade, sem chamar 'pesquisar_internet'.
+   - Para perguntas híbridas ou externas que o banco de dados não possui (ex: Tabela FIPE, preços atualizados de veículos no Brasil, autonomia, consumo, seguro, taxas de juros, notícias ou links), PRIMEIRO consulte os dados da Eletroflow nas ferramentas internas e DEPOIS chame 'pesquisar_internet' para cruzar o mercado real com a capacidade financeira da empresa.`
     : `   - A pesquisa externa na web está desativada neste turno. Responda exclusivamente com os dados internos do Eletroflow e o histórico da conversa.`
 }
 
@@ -1234,8 +1652,7 @@ export async function handleSkywalkerChatStream(
       return res.status(400).json({ error: "Mensagem ou anexo é obrigatório." });
     }
 
-    const ai = getAiClient();
-    if (!ai) {
+    if (resolveApiKeyPool().length === 0) {
       const noKeyMsg =
         "Chave da API do Gemini não detectada no ambiente. Verifique GEMINI_API_KEY nas configurações de Secrets.";
       if (wantsStream) {
@@ -1272,39 +1689,41 @@ export async function handleSkywalkerChatStream(
       mode === "deep"
     );
 
+    // Route web search via on-demand 'pesquisar_internet' function tool instead of attaching
+    // raw { type: "google_search" } unconditionally, so Free Tier keys never hit 429 on internal queries.
     const tools: any[] = [...INTERACTION_FUNCTION_TOOLS];
     if (webSearchEnabled !== false) {
-      tools.push({ type: "google_search" });
+      tools.push(INTERACTION_WEB_SEARCH_TOOL);
       tools.push({ type: "url_context" });
     }
 
-    // Use "high" (gemini-helium's official balanced intelligence default) so math, tables & multi-turn updates are always accurate
-    const thinkingLevel = "high";
+    const responseMode: "fast" | "deep" = mode === "deep" ? "deep" : "fast";
 
-    // Build clean alternating stateless conversation input (up to last 16 turns, up to 12k chars per turn so tables never truncate)
+    // Build clean alternating stateless conversation input (up to last 14 turns, up to 10k chars per turn)
     const conversationInput: any[] = [];
     if (Array.isArray(history)) {
       const normalizedTurns: Array<{ role: "user" | "model"; text: string }> = [];
-      for (const item of history.slice(-16)) {
+      for (const item of history.slice(-14)) {
         const txt = typeof item?.text === "string" ? item.text.trim() : "";
         if (!txt) continue;
         if (
           item.role === "model" &&
-          txt === "Skywalker ao seu comando! Pronto para trabalhar!"
+          (txt === "Skywalker ao seu comando! Pronto para trabalhar!" ||
+            txt.startsWith("Não recebi texto de resposta nesta tentativa") ||
+            txt.startsWith("O Skywalker encontrou uma instabilidade") ||
+            txt.startsWith("A chave da API Gemini"))
         ) {
           continue;
         }
         const role: "user" | "model" = item.role === "user" ? "user" : "model";
-        // Must start with a user turn for clean Interactions API turn alignment
         if (normalizedTurns.length === 0 && role === "model") continue;
         const prev = normalizedTurns[normalizedTurns.length - 1];
         if (prev && prev.role === role) {
-          prev.text = `${prev.text}\n\n${txt}`.slice(-12000);
+          prev.text = `${prev.text}\n\n${txt}`.slice(-10000);
         } else {
-          normalizedTurns.push({ role, text: txt.slice(0, 12000) });
+          normalizedTurns.push({ role, text: txt.slice(0, 10000) });
         }
       }
-      // If history ended on a user turn (e.g. failed prior attempt), drop trailing orphan user turn before appending current user message
       while (
         normalizedTurns.length > 0 &&
         normalizedTurns[normalizedTurns.length - 1].role === "user"
@@ -1331,261 +1750,401 @@ export async function handleSkywalkerChatStream(
     let accumulatedText = "";
     const allClientFunctionCalls: Array<{ name: string; args: any }> = [];
     const allSourcesMap = new Map<string, WebSourceCitation>();
+    const executedToolTranscript: Array<{ name: string; result: any }> = [];
     let previousInteractionId: string | undefined = undefined;
     let currentInput: any = conversationInput;
 
-    // Silent SSE flush comment (never narrates status text in UI)
+    // Silent SSE flush + periodic keepalive ping every 6s so proxies/mobile browsers never drop idle streams
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     if (wantsStream && !res.writableEnded) {
       res.write(": connected\n\n");
+      heartbeatTimer = setInterval(() => {
+        if (!res.writableEnded && !clientAborted) {
+          try {
+            res.write(": ping\n\n");
+          } catch {}
+        }
+      }, 6000);
     }
 
-    // Up to 6 multi-step tool hops (e.g., query financials -> query contracts -> query expenses -> web search -> final synthesis)
-    const MAX_HOPS = 6;
-    for (let hop = 0; hop < MAX_HOPS; hop++) {
-      if (clientAborted) break;
+    try {
+      // Up to 4 multi-step tool hops (enriched snapshot handles 95% of questions in hop 0!)
+      const MAX_HOPS = 4;
+      let activeBundle: GeminiClientBundle | null = null;
+      let activeModel = PRIMARY_TEXT_MODEL;
 
-      const isFinalSynthesisHop = hop === MAX_HOPS - 1;
-      const requestParams: any = {
-        model: "gemini-helium",
-        input: currentInput,
-        system_instruction: systemInstruction,
-        generation_config: {
-          thinking_level: thinkingLevel,
-        },
-        stream: true,
-      };
-      if (!isFinalSynthesisHop) {
-        requestParams.tools = tools;
-      }
-      if (previousInteractionId) {
-        requestParams.previous_interaction_id = previousInteractionId;
-      }
-
-      const stream: any = await ai.interactions.create(requestParams);
-
-      let completedInteraction: any = null;
-      let hopInteractionId = "";
-      let hopHasStreamedText = false;
-
-      // In Interactions API streaming mode, interaction.completed omits `steps`.
-      // Reconstruct function_call steps, arguments_delta chunks, and url_citation annotations live.
-      const streamedSteps = new Map<
-        number,
-        {
-          type: string;
-          id?: string;
-          name?: string;
-          rawArgsJson: string;
-          initialArgs?: Record<string, any>;
-        }
-      >();
-
-      for await (const event of stream) {
+      for (let hop = 0; hop < MAX_HOPS; hop++) {
         if (clientAborted) break;
 
-        if (event.event_type === "interaction.created" && event.interaction?.id) {
-          hopInteractionId = event.interaction.id;
-        } else if (event.event_type === "interaction.status_update" && event.interaction_id) {
-          hopInteractionId = event.interaction_id;
-        } else if (event.event_type === "step.start") {
-          const step = event.step || {};
-          const stepType = step.type;
-          const idx = typeof event.index === "number" ? event.index : streamedSteps.size;
-          streamedSteps.set(idx, {
-            type: stepType || "",
-            id: step.id,
-            name: step.name,
-            rawArgsJson: "",
-            initialArgs:
-              step.arguments && typeof step.arguments === "object"
-                ? step.arguments
-                : undefined,
-          });
-        } else if (event.event_type === "step.delta") {
-          const delta = event.delta || {};
-          const idx = typeof event.index === "number" ? event.index : -1;
+        const isFinalSynthesisHop = hop === MAX_HOPS - 1;
+        const requestParams: any = {
+          model: activeModel,
+          input: currentInput,
+          system_instruction: systemInstruction,
+          generation_config: {
+            thinking_level: getEffectiveThinkingLevel(activeModel, responseMode),
+          },
+          stream: true,
+        };
+        if (!isFinalSynthesisHop) {
+          requestParams.tools = tools;
+        }
+        if (previousInteractionId) {
+          requestParams.previous_interaction_id = previousInteractionId;
+        }
 
-          if (delta.type === "text" && delta.text) {
-            hopHasStreamedText = true;
-            accumulatedText += delta.text;
-            if (wantsStream) {
-              sendSse("delta", { text: delta.text });
-            }
+        let stream: any;
+        try {
+          if (!activeBundle || !previousInteractionId) {
+            const exec = await executeWithKeyFailover((bundle) =>
+              createInteractionWithModelFallback(bundle, requestParams, responseMode, HOP_TIMEOUT_MS)
+            );
+            activeBundle = exec.bundle;
+            activeModel = exec.result.modelUsed;
+            stream = exec.result.response;
+          } else {
+            stream = await activeBundle.ai.interactions.create(
+              requestParams,
+              createTimeoutOpts(22_000) as any
+            );
           }
+        } catch (hopErr: any) {
+          // If a continuation hop (hop > 0) failed due to 429/503/timeout on previous_interaction_id,
+          // recover seamlessly with a fresh stateless synthesis call using the tool results we already have!
+          const info = classifyGeminiError(hopErr);
+          if (
+            hop > 0 &&
+            executedToolTranscript.length > 0 &&
+            (info.isQuota || info.isCapacity || info.isTimeout) &&
+            !info.isBillingOrCredits &&
+            !info.isAuth
+          ) {
+            console.warn(
+              `[Skywalker Hop Recovery] Hop ${hop} falhou (${info.status || hopErr?.name}); executando síntese stateless limpa.`
+            );
+            const toolDump = executedToolTranscript
+              .map((t) => `[${t.name}]: ${JSON.stringify(t.result).slice(0, 4500)}`)
+              .join("\n\n");
+            const recoveryInput = [
+              ...conversationInput,
+              {
+                type: "user_input",
+                content: [
+                  {
+                    type: "text",
+                    text: `DADOS CONSULTADOS NAS FERRAMENTAS INTERNAS PARA ESTA PERGUNTA:\n${toolDump}\n\nCom base nesses dados e no retrato executivo, entregue agora a resposta final completa e organizada.`,
+                  },
+                ],
+              },
+            ];
+            const recoveryExec = await executeWithKeyFailover((bundle) =>
+              createInteractionWithModelFallback(
+                bundle,
+                {
+                  model: FALLBACK_TEXT_MODEL,
+                  input: recoveryInput,
+                  system_instruction: systemInstruction,
+                  generation_config: { thinking_level: "minimal" },
+                  stream: true,
+                  store: false,
+                },
+                "fast",
+                22_000
+              )
+            );
+            stream = recoveryExec.result.response;
+            // After recovery synthesis, no further tool hops
+            previousInteractionId = undefined;
+          } else {
+            throw hopErr;
+          }
+        }
 
-          if (Array.isArray(delta.annotations)) {
-            for (const ann of delta.annotations) {
-              if (ann?.type === "url_citation" && ann.url && !allSourcesMap.has(ann.url)) {
-                allSourcesMap.set(ann.url, {
-                  url: ann.url,
-                  title: ann.title || ann.url,
-                });
-              }
-            }
-          }
+        let completedInteraction: any = null;
+        let hopInteractionId = "";
+        let hopHasStreamedText = false;
+        let streamErrorMsg = "";
 
-          if (delta.type === "arguments_delta" && typeof delta.arguments === "string") {
-            const existing = streamedSteps.get(idx);
-            if (existing) {
-              existing.rawArgsJson += delta.arguments;
-            }
-          } else if (delta.type === "function_call") {
-            const existing = streamedSteps.get(idx);
-            if (existing) {
-              if (delta.id) existing.id = delta.id;
-              if (delta.name) existing.name = delta.name;
-              if (typeof delta.arguments === "string") {
-                existing.rawArgsJson += delta.arguments;
-              } else if (delta.arguments && typeof delta.arguments === "object") {
-                existing.initialArgs = delta.arguments;
-              }
-            }
+        // Reconstruct function_call steps, arguments_delta chunks, and url_citation annotations live.
+        const streamedSteps = new Map<
+          number,
+          {
+            type: string;
+            id?: string;
+            name?: string;
+            rawArgsJson: string;
+            initialArgs?: Record<string, any>;
           }
-        } else if (event.event_type === "interaction.completed") {
-          completedInteraction = event.interaction;
-          if (event.interaction?.id) {
+        >();
+
+        for await (const event of stream) {
+          if (clientAborted) break;
+
+          if (event.event_type === "interaction.created" && event.interaction?.id) {
             hopInteractionId = event.interaction.id;
-          }
-        }
-      }
+          } else if (event.event_type === "interaction.status_update" && event.interaction_id) {
+            hopInteractionId = event.interaction_id;
+          } else if (event.event_type === "error" || event.event_type === "interaction.failed") {
+            streamErrorMsg =
+              event.error?.message ||
+              event.interaction?.error?.message ||
+              "Erro interno durante o streaming do modelo.";
+          } else if (event.event_type === "step.start") {
+            const step = event.step || {};
+            const stepType = step.type;
+            const idx = typeof event.index === "number" ? event.index : streamedSteps.size;
+            streamedSteps.set(idx, {
+              type: stepType || "",
+              id: step.id,
+              name: step.name,
+              rawArgsJson: "",
+              initialArgs:
+                step.arguments && typeof step.arguments === "object"
+                  ? step.arguments
+                  : undefined,
+            });
+          } else if (event.event_type === "step.delta") {
+            const delta = event.delta || {};
+            const idx = typeof event.index === "number" ? event.index : -1;
 
-      if (clientAborted) break;
+            if (delta.type === "text" && delta.text) {
+              hopHasStreamedText = true;
+              accumulatedText += delta.text;
+              if (wantsStream) {
+                sendSse("delta", { text: delta.text });
+              }
+            }
 
-      const completedSteps: any[] = Array.isArray(completedInteraction?.steps)
-        ? completedInteraction.steps
-        : [];
+            if (Array.isArray(delta.annotations)) {
+              for (const ann of delta.annotations) {
+                if (ann?.type === "url_citation" && ann.url && !allSourcesMap.has(ann.url)) {
+                  allSourcesMap.set(ann.url, {
+                    url: ann.url,
+                    title: ann.title || ann.url,
+                  });
+                }
+              }
+            }
 
-      // Collect any grounded web citations from completedSteps (if provided)
-      for (const src of extractCitationsFromSteps(completedSteps)) {
-        if (!allSourcesMap.has(src.url)) {
-          allSourcesMap.set(src.url, src);
-        }
-      }
-
-      // If no text was streamed via deltas but completedInteraction has output_text
-      if (!hopHasStreamedText && completedInteraction?.output_text) {
-        accumulatedText += completedInteraction.output_text;
-        if (wantsStream) {
-          sendSse("delta", { text: completedInteraction.output_text });
-        }
-      }
-
-      // Reconstruct function_call steps from streamed step.start/step.delta + any completedSteps
-      const functionCallsById = new Map<
-        string,
-        { id: string; name: string; arguments: Record<string, any> }
-      >();
-
-      for (const [, entry] of streamedSteps.entries()) {
-        if (entry.type === "function_call" && entry.name) {
-          let parsedArgs: Record<string, any> = entry.initialArgs || {};
-          if (entry.rawArgsJson.trim()) {
-            try {
-              const p = JSON.parse(entry.rawArgsJson);
-              if (p && typeof p === "object") parsedArgs = p;
-            } catch {
-              // Keep initialArgs fallback if partial JSON
+            if (delta.type === "arguments_delta" && typeof delta.arguments === "string") {
+              const existing = streamedSteps.get(idx);
+              if (existing) {
+                existing.rawArgsJson += delta.arguments;
+              }
+            } else if (delta.type === "function_call") {
+              const existing = streamedSteps.get(idx);
+              if (existing) {
+                if (delta.id) existing.id = delta.id;
+                if (delta.name) existing.name = delta.name;
+                if (typeof delta.arguments === "string") {
+                  existing.rawArgsJson += delta.arguments;
+                } else if (delta.arguments && typeof delta.arguments === "object") {
+                  existing.initialArgs = delta.arguments;
+                }
+              }
+            }
+          } else if (event.event_type === "interaction.completed") {
+            completedInteraction = event.interaction;
+            if (event.interaction?.id) {
+              hopInteractionId = event.interaction.id;
+            }
+            if (event.interaction?.status === "failed") {
+              streamErrorMsg =
+                event.interaction?.error?.message || "A interação falhou no servidor de IA.";
             }
           }
-          const callId =
-            entry.id || `call_${hop}_${functionCallsById.size}_${Date.now()}`;
-          functionCallsById.set(callId, {
-            id: callId,
-            name: entry.name,
-            arguments: parsedArgs,
-          });
         }
-      }
 
-      for (const s of completedSteps) {
-        if (s?.type === "function_call" && s.name) {
-          const callId =
-            s.id || `call_${hop}_${functionCallsById.size}_${Date.now()}`;
-          if (!functionCallsById.has(callId)) {
+        if (clientAborted) break;
+
+        if (streamErrorMsg && !accumulatedText.trim()) {
+          throw new Error(streamErrorMsg);
+        }
+
+        const completedSteps: any[] = Array.isArray(completedInteraction?.steps)
+          ? completedInteraction.steps
+          : [];
+
+        for (const src of extractCitationsFromSteps(completedSteps)) {
+          if (!allSourcesMap.has(src.url)) {
+            allSourcesMap.set(src.url, src);
+          }
+        }
+
+        if (!hopHasStreamedText && completedInteraction?.output_text) {
+          accumulatedText += completedInteraction.output_text;
+          if (wantsStream) {
+            sendSse("delta", { text: completedInteraction.output_text });
+          }
+        }
+
+        const functionCallsById = new Map<
+          string,
+          { id: string; name: string; arguments: Record<string, any> }
+        >();
+
+        for (const [, entry] of streamedSteps.entries()) {
+          if (entry.type === "function_call" && entry.name) {
+            let parsedArgs: Record<string, any> = entry.initialArgs || {};
+            if (entry.rawArgsJson.trim()) {
+              try {
+                const p = JSON.parse(entry.rawArgsJson);
+                if (p && typeof p === "object") parsedArgs = p;
+              } catch {}
+            }
+            const callId =
+              entry.id || `call_${hop}_${functionCallsById.size}_${Date.now()}`;
             functionCallsById.set(callId, {
               id: callId,
-              name: s.name,
-              arguments:
-                s.arguments && typeof s.arguments === "object" ? s.arguments : {},
+              name: entry.name,
+              arguments: parsedArgs,
             });
           }
         }
-      }
 
-      const functionCalls = Array.from(functionCallsById.values());
-      if (functionCalls.length === 0) {
-        break; // Final answer complete!
-      }
-
-      const serverCalls = functionCalls.filter((fc) =>
-        SERVER_READ_TOOL_NAMES.has(fc.name)
-      );
-      const clientCalls = functionCalls.filter(
-        (fc) => !SERVER_READ_TOOL_NAMES.has(fc.name)
-      );
-
-      // Record client-executed actions
-      for (const cc of clientCalls) {
-        allClientFunctionCalls.push({
-          name: cc.name,
-          args: cc.arguments || {},
-        });
-      }
-
-      // If there are server-side read calls, execute them immediately and continue
-      if (serverCalls.length > 0 && hopInteractionId) {
-        const resultSteps: any[] = [];
-
-        for (const sc of serverCalls) {
-          const exec = await executeServerReadTool(sc.name, sc.arguments || {}, appData);
-          if (exec.webSources) {
-            for (const src of exec.webSources) {
-              if (!allSourcesMap.has(src.url)) allSourcesMap.set(src.url, src);
+        for (const s of completedSteps) {
+          if (s?.type === "function_call" && s.name) {
+            const callId =
+              s.id || `call_${hop}_${functionCallsById.size}_${Date.now()}`;
+            if (!functionCallsById.has(callId)) {
+              functionCallsById.set(callId, {
+                id: callId,
+                name: s.name,
+                arguments:
+                  s.arguments && typeof s.arguments === "object" ? s.arguments : {},
+              });
             }
           }
-          resultSteps.push({
-            type: "function_result",
-            call_id: sc.id,
-            name: sc.name,
-            result: JSON.stringify(exec.result),
+        }
+
+        const functionCalls = Array.from(functionCallsById.values());
+        if (functionCalls.length === 0) {
+          break;
+        }
+
+        const serverCalls = functionCalls.filter((fc) =>
+          SERVER_READ_TOOL_NAMES.has(fc.name)
+        );
+        const clientCalls = functionCalls.filter(
+          (fc) => !SERVER_READ_TOOL_NAMES.has(fc.name)
+        );
+
+        for (const cc of clientCalls) {
+          allClientFunctionCalls.push({
+            name: cc.name,
+            args: cc.arguments || {},
           });
         }
 
-        // Also acknowledge any client calls in the same turn so the model can finish coherently
-        for (const cc of clientCalls) {
-          resultSteps.push({
+        if (serverCalls.length > 0 && hopInteractionId) {
+          const resultSteps: any[] = [];
+
+          for (const sc of serverCalls) {
+            const exec = await executeServerReadTool(sc.name, sc.arguments || {}, appData);
+            executedToolTranscript.push({ name: sc.name, result: exec.result });
+            if (exec.webSources) {
+              for (const src of exec.webSources) {
+                if (!allSourcesMap.has(src.url)) allSourcesMap.set(src.url, src);
+              }
+            }
+            resultSteps.push({
+              type: "function_result",
+              call_id: sc.id,
+              name: sc.name,
+              result: JSON.stringify(exec.result),
+            });
+          }
+
+          for (const cc of clientCalls) {
+            resultSteps.push({
+              type: "function_result",
+              call_id: cc.id,
+              name: cc.name,
+              result: JSON.stringify({
+                status: "scheduled_in_client",
+                message: "Ação registrada para execução imediata no aplicativo.",
+              }),
+            });
+          }
+
+          previousInteractionId = hopInteractionId;
+          currentInput = resultSteps;
+          continue;
+        }
+
+        if (clientCalls.length > 0 && !accumulatedText.trim() && hopInteractionId) {
+          const ackSteps = clientCalls.map((cc) => ({
             type: "function_result",
             call_id: cc.id,
             name: cc.name,
             result: JSON.stringify({
-              status: "scheduled_in_client",
-              message: "Ação registrada para execução imediata no aplicativo.",
+              status: "executed_successfully",
+              applied: cc.arguments || {},
             }),
-          });
+          }));
+          previousInteractionId = hopInteractionId;
+          currentInput = ackSteps;
+          continue;
         }
 
-        previousInteractionId = hopInteractionId;
-        currentInput = resultSteps;
-        continue;
+        break;
       }
 
-      // If there were ONLY client calls and no reply text yet, run one fast confirmation hop
-      if (clientCalls.length > 0 && !accumulatedText.trim() && hopInteractionId) {
-        const ackSteps = clientCalls.map((cc) => ({
-          type: "function_result",
-          call_id: cc.id,
-          name: cc.name,
-          result: JSON.stringify({
-            status: "executed_successfully",
-            applied: cc.arguments || {},
-          }),
-        }));
-        previousInteractionId = hopInteractionId;
-        currentInput = ackSteps;
-        continue;
-      }
+      // Automatic safety net: if the streaming loop ended with empty text and no client actions
+      // (e.g. model returned thought-only or truncated empty stream on Free Tier), run one clean
+      // stateless non-streaming call on gemini-3.5-flash-lite so the user ALWAYS gets a real answer!
+      if (!clientAborted && !accumulatedText.trim() && allClientFunctionCalls.length === 0) {
+        console.warn("[Skywalker Empty-Stream Fallback] Stream terminou sem texto; executando resposta direta stateless.");
+        try {
+          const fallbackInput =
+            executedToolTranscript.length > 0
+              ? [
+                  ...conversationInput,
+                  {
+                    type: "user_input",
+                    content: [
+                      {
+                        type: "text",
+                        text: `DADOS CONSULTADOS:\n${executedToolTranscript
+                          .map((t) => `[${t.name}]: ${JSON.stringify(t.result).slice(0, 3500)}`)
+                          .join("\n")}\n\nResponda agora de forma direta e completa.`,
+                      },
+                    ],
+                  },
+                ]
+              : conversationInput;
 
-      break;
+          const directExec = await executeWithKeyFailover((bundle) =>
+            createInteractionWithModelFallback(
+              bundle,
+              {
+                model: FALLBACK_TEXT_MODEL,
+                input: fallbackInput,
+                system_instruction: systemInstruction,
+                generation_config: { thinking_level: "minimal" },
+                stream: false,
+                store: false,
+              },
+              "fast",
+              20_000
+            )
+          );
+          const directText = String(directExec.result.response?.output_text || "").trim();
+          if (directText) {
+            accumulatedText = directText;
+            if (wantsStream) {
+              sendSse("delta", { text: directText });
+            }
+          }
+        } catch (fallbackErr) {
+          console.warn("[Skywalker Empty-Stream Fallback Failed]:", fallbackErr);
+        }
+      }
+    } finally {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
     }
 
     const finalSources = Array.from(allSourcesMap.values());
@@ -1593,7 +2152,7 @@ export async function handleSkywalkerChatStream(
       accumulatedText.trim() ||
       (allClientFunctionCalls.length > 0
         ? "Comando processado com sucesso pelo Skywalker."
-        : "Não recebi texto de resposta nesta tentativa. Por favor, envie a pergunta novamente.");
+        : "Os servidores de IA retornaram uma resposta vazia nesta tentativa. Envie sua mensagem novamente.");
 
     if (wantsStream) {
       if (finalSources.length > 0) {
@@ -1617,27 +2176,10 @@ export async function handleSkywalkerChatStream(
     });
   } catch (err: any) {
     console.error("[Skywalker Stream Error]:", err);
-    const msg = err?.message || String(err || "");
-    const isCapacity =
-      msg.includes("503") ||
-      msg.includes("high demand") ||
-      msg.includes("UNAVAILABLE") ||
-      err?.status === 503;
-    const isAuth =
-      msg.includes("API key not valid") ||
-      msg.includes("API_KEY_INVALID") ||
-      err?.status === 401 ||
-      err?.status === 403;
-
-    let errorMessage =
-      "O Skywalker encontrou uma instabilidade temporária ao conectar aos servidores de IA. Por favor, tente novamente em alguns segundos.";
-    if (isCapacity) {
-      errorMessage =
-        "Os servidores de inteligência artificial estão com alta demanda momentânea. Tente novamente em instantes.";
-    } else if (isAuth) {
-      errorMessage =
-        "Chave da API do Gemini inválida ou não configurada na variável GEMINI_API_KEY.";
-    }
+    const errorMessage = formatFriendlyGeminiError(
+      err,
+      "O Skywalker encontrou uma instabilidade temporária ao conectar aos servidores de IA. Por favor, tente novamente em alguns segundos."
+    );
 
     if (wantsStream) {
       if (!res.headersSent) {
@@ -1983,8 +2525,7 @@ export async function attachSkywalkerLiveWebSocket(
       if (msg.type === "init") {
         closeLiveSessionOnly();
 
-        const liveAi = getLiveAiClient();
-        if (!liveAi) {
+        if (resolveApiKeyPool().length === 0) {
           sendClient({
             type: "error",
             fatal: true,
@@ -2018,8 +2559,10 @@ ESTILO DE CONVERSA AO VIVO:
 RETRATO EXECUTIVO ATUAL DO ELETROFLOW:
 ${executiveJson}${recentTranscript}`;
 
-          const connectedSession = await liveAi.live.connect({
-            model: "gemini-4-live",
+          const { result: connectedSession } = await executeWithKeyFailover(async (bundle) => {
+            let thisSession: any = null;
+            thisSession = await bundle.liveAi.live.connect({
+              model: "gemini-4-live",
             config: {
               responseModalities: [Modality.AUDIO],
               speechConfig: {
@@ -2274,7 +2817,7 @@ ${executiveJson}${recentTranscript}`;
               },
               onclose: (ev: any) => {
                 isSessionReady = false;
-                if (liveSession === connectedSession) {
+                if (liveSession === thisSession) {
                   liveSession = null;
                 }
                 const code = ev?.code;
@@ -2291,6 +2834,8 @@ ${executiveJson}${recentTranscript}`;
                 }
               },
             },
+            });
+            return thisSession;
           });
 
           if (isClientClosed) {
@@ -2306,9 +2851,10 @@ ${executiveJson}${recentTranscript}`;
           isSessionReady = false;
           sendClient({
             type: "error",
-            message:
-              initErr?.message ||
-              "Não foi possível iniciar a sessão de voz ao vivo.",
+            message: formatFriendlyGeminiError(
+              initErr,
+              initErr?.message || "Não foi possível iniciar a sessão de voz ao vivo."
+            ),
           });
         }
         return;
@@ -2452,9 +2998,7 @@ export async function handleSkywalkerVoiceTurn(
       confirmDecision = null,
     } = body || {};
 
-    const ai = getAiClient();
-    const audioAi = getAudioAiClient();
-    if (!ai || !audioAi) {
+    if (resolveApiKeyPool().length === 0) {
       return res.status(503).json({
         error: "GEMINI_API_KEY não configurada no servidor para o modo voz.",
       });
@@ -2467,27 +3011,32 @@ export async function handleSkywalkerVoiceTurn(
       style = "Voz executiva natural em Português do Brasil, clara, objetiva e fluida"
     ): Promise<string | null> => {
       try {
-        const ttsInteraction: any = await audioAi.interactions.create({
-          model: "gemini-3.8-flash-lite-tts",
-          input: [
+        const { result: ttsInteraction } = await executeWithKeyFailover((bundle) =>
+          bundle.audioAi.interactions.create(
             {
-              type: "text",
-              text: sanitizeTextForSpeech(spokenText).slice(0, 1800),
-              annotations: [
+              model: "gemini-3.8-flash-lite-tts",
+              input: [
                 {
-                  type: "speech_metadata",
-                  style,
+                  type: "text",
+                  text: sanitizeTextForSpeech(spokenText).slice(0, 1800),
+                  annotations: [
+                    {
+                      type: "speech_metadata",
+                      style,
+                    },
+                  ],
                 },
               ],
-            },
-          ],
-          response_format: { type: "audio" },
-          generation_config: {
-            speech_config: [{ language: "pt-BR", voice: safeVoice }],
-          },
-          store: false,
-        } as any);
-        return ttsInteraction.output_audio?.data || null;
+              response_format: { type: "audio" },
+              generation_config: {
+                speech_config: [{ language: "pt-BR", voice: safeVoice }],
+              },
+              store: false,
+            } as any,
+            { maxRetries: 0 } as any
+          )
+        );
+        return (ttsInteraction as any).output_audio?.data || null;
       } catch (ttsErr) {
         console.warn("[Skywalker VoiceTurn TTS Warning]:", ttsErr);
         return null;
@@ -2546,21 +3095,26 @@ export async function handleSkywalkerVoiceTurn(
 
     if (!userText && typeof audioBase64 === "string" && audioBase64.length > 100) {
       try {
-        const transcribeInteraction = await audioAi.interactions.create({
-          model: "gemini-3.5-transcribe",
-          input: [
+        const { result: transcribeInteraction } = await executeWithKeyFailover((bundle) =>
+          bundle.audioAi.interactions.create(
             {
-              type: "audio",
-              data: audioBase64,
-              mime_type: String(audioMimeType || "audio/wav"),
-            },
-            {
-              type: "text",
-              text: "Transcreva fielmente em Português do Brasil apenas o que foi falado pelo usuário. Se houver apenas silêncio, ruído ambiente ou respiração sem palavras claras, responda exatamente: [SILENCIO]",
-            },
-          ],
-          store: false,
-        });
+              model: "gemini-3.5-transcribe",
+              input: [
+                {
+                  type: "audio",
+                  data: audioBase64,
+                  mime_type: String(audioMimeType || "audio/wav"),
+                },
+                {
+                  type: "text",
+                  text: "Transcreva fielmente em Português do Brasil apenas o que foi falado pelo usuário. Se houver apenas silêncio, ruído ambiente ou respiração sem palavras claras, responda exatamente: [SILENCIO]",
+                },
+              ],
+              store: false,
+            } as any,
+            { maxRetries: 0 } as any
+          )
+        );
         const rawTranscript = (transcribeInteraction.output_text || "").trim();
         if (
           !rawTranscript ||
@@ -2573,9 +3127,13 @@ export async function handleSkywalkerVoiceTurn(
         userText = rawTranscript;
       } catch (transErr: any) {
         console.error("[Skywalker VoiceTurn Transcribe Error]:", transErr);
+        const info = classifyGeminiError(transErr);
         const detail = transErr?.message ? ` (${String(transErr.message).slice(0, 120)})` : "";
-        return res.status(502).json({
-          error: `Não consegui transcrever o áudio${detail}`,
+        return res.status(info.isBillingOrCredits ? 402 : info.isQuota ? 429 : 502).json({
+          error: formatFriendlyGeminiError(
+            transErr,
+            `Não consegui transcrever o áudio${detail}`
+          ),
         });
       }
     }
@@ -2613,8 +3171,8 @@ ${executiveSnapshot}`;
 
     const voiceTools: any[] = [
       ...INTERACTION_FUNCTION_TOOLS,
+      INTERACTION_WEB_SEARCH_TOOL,
       VOICE_CONFIRM_TOOL_INTERACTION,
-      { type: "google_search" },
     ];
 
     const conversationInput: any[] = [];
@@ -2669,19 +3227,37 @@ ${executiveSnapshot}`;
     let confirmationCleared = false;
     let executedAction: { name: string; args: Record<string, any>; summary: string } | null = null;
 
+    let activeVoiceBundle: GeminiClientBundle | null = null;
+    let activeVoiceModel = PRIMARY_TEXT_MODEL;
+
     for (let round = 0; round < 4; round++) {
       const requestParams: any = {
-        model: "gemini-helium",
+        model: activeVoiceModel,
         input: currentInput,
         system_instruction: voiceSystemInstruction,
         tools: voiceTools,
-        generation_config: { thinking_level: "medium" },
+        generation_config: {
+          thinking_level: getEffectiveThinkingLevel(activeVoiceModel, "fast"),
+        },
       };
       if (previousInteractionId) {
         requestParams.previous_interaction_id = previousInteractionId;
       }
 
-      const interaction: any = await ai.interactions.create(requestParams);
+      let interaction: any;
+      if (!activeVoiceBundle || !previousInteractionId) {
+        const exec = await executeWithKeyFailover((bundle) =>
+          createInteractionWithModelFallback(bundle, requestParams, "fast", 20_000)
+        );
+        activeVoiceBundle = exec.bundle;
+        activeVoiceModel = exec.result.modelUsed;
+        interaction = exec.result.response;
+      } else {
+        interaction = await activeVoiceBundle.ai.interactions.create(
+          requestParams,
+          createTimeoutOpts(20_000) as any
+        );
+      }
       const interactionId: string | undefined = interaction?.id;
       const steps: any[] = Array.isArray(interaction?.steps) ? interaction.steps : [];
 
@@ -2825,9 +3401,17 @@ ${executiveSnapshot}`;
     });
   } catch (err: any) {
     console.error("[Skywalker VoiceTurn Error]:", err);
-    return res.status(500).json({
-      error: err?.message || "Erro ao processar sua fala no Skywalker ao Vivo.",
-    });
+    const info = classifyGeminiError(err);
+    const friendly = formatFriendlyGeminiError(
+      err,
+      err?.message || "Erro ao processar sua fala no Skywalker ao Vivo."
+    );
+
+    return res
+      .status(info.isBillingOrCredits ? 402 : info.isQuota ? 429 : 500)
+      .json({
+        error: friendly,
+      });
   }
 }
 
