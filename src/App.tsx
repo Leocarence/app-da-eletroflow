@@ -793,7 +793,11 @@ export default function App() {
   );
 
   const handleStartRental = useCallback(
-    (newRental: Omit<Rental, 'id' | 'status'>) => {
+    (
+      newRental: Omit<Rental, 'id' | 'status'>,
+      options?: { depositPaidNow?: boolean; paymentDate?: string }
+    ) => {
+      const todayStr = getBrasiliaDateStr();
       const created: Rental = {
         ...newRental,
         id: 'r_' + Math.random().toString(36).substring(2, 11),
@@ -805,26 +809,37 @@ export default function App() {
       );
       const nextTxs = [...transactionsRef.current];
 
-      if (newRental.depositValue > 0) {
+      // For contracts starting in the future, payments received upon signing enter cash today (or on chosen paymentDate),
+      // while historical/today contracts keep startDate to preserve timeline accuracy.
+      const effectivePaymentDate =
+        options?.paymentDate ||
+        (newRental.startDate > todayStr ? todayStr : newRental.startDate);
+      const paymentStatus: 'realized' | 'pending' =
+        effectivePaymentDate <= todayStr ? 'realized' : 'pending';
+      const shouldRecordDeposit = options?.depositPaidNow ?? true;
+
+      if (newRental.depositValue > 0 && shouldRecordDeposit) {
         nextTxs.push({
           id: 't_start_deposit_' + Math.random().toString(36).substring(2, 11),
-          date: newRental.startDate,
+          date: effectivePaymentDate,
           type: 'caucao_recebido',
           value: newRental.depositValue,
           vehicleId: newRental.vehicleId,
           category: 'Depósito de Garantia',
           description: `Depósito de garantia (Caução) - Locatário: ${newRental.tenantName}`,
+          status: paymentStatus,
         });
       }
       if (newRental.semanaAdiantada) {
         nextTxs.push({
           id: 't_start_rent_' + Math.random().toString(36).substring(2, 11),
-          date: newRental.startDate,
+          date: effectivePaymentDate,
           type: 'receita',
           value: newRental.weeklyRate,
           vehicleId: newRental.vehicleId,
           category: 'Aluguel Semanal',
           description: `Aluguel Semanal (Semana Adiantada) - Locatário: ${newRental.tenantName}`,
+          status: paymentStatus,
         });
       }
 
@@ -925,7 +940,8 @@ export default function App() {
             t.vehicleId === targetRental.vehicleId &&
             (t.description.toLowerCase().includes(targetRental.tenantName.toLowerCase()) ||
               t.category.toLowerCase().includes('aluguel') ||
-              t.category.toLowerCase().includes('caução'));
+              t.category.toLowerCase().includes('caução') ||
+              t.category.toLowerCase().includes('garantia'));
           return !isRelated;
         });
         void commitDomainMutation(

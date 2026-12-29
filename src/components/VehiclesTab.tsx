@@ -538,7 +538,11 @@ export default function VehiclesTab({
       .filter(t => t.type === 'caucao_devolvido')
       .reduce((sum, t) => sum + t.value, 0);
 
-    const netDepositInHand = depositsReceived - depositsReturned;
+    const depositsRetained = effectiveVehicleTransactions
+      .filter(t => t.type === 'receita' && t.category && (t.category === 'Retenção de Caução' || t.category.includes('Retenção')))
+      .reduce((sum, t) => sum + t.value, 0);
+
+    const netDepositInHand = Math.max(0, depositsReceived - depositsReturned - depositsRetained);
     const netProfit = totalRevenues - totalExpenses;
 
     const financingExpenses = effectiveVehicleTransactions

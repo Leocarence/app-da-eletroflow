@@ -218,13 +218,14 @@ export function normalizeEtag(etag?: string | null): string {
 
 export function estimateCashFromPayload(data: any): number {
   const txs = Array.isArray(data?.transactions) ? data.transactions : [];
+  const todayStr = getBrasiliaDateKey();
   let rev = 0;
   let exp = 0;
   let cRec = 0;
   let cDev = 0;
   let cRet = 0;
   for (const t of txs) {
-    if (!t || typeof t !== "object") continue;
+    if (!t || typeof t !== "object" || !t.date || String(t.date) > todayStr) continue;
     const v = Number(t.value || 0);
     if (!Number.isFinite(v)) continue;
     if (t.type === "receita") {

@@ -77,6 +77,16 @@
           "notes": "Quilometragem inicial registrada."
         }
       ]
+    },
+    {
+      "brandModel": "Dolphin GS ",
+      "plate": "SSI4G05",
+      "weeklyRate": 1550,
+      "depositValue": 3000,
+      "status": "rented",
+      "acquisitionDate": "2026-12-26",
+      "id": "v_tdrtjol85",
+      "mileageHistory": []
     }
   ],
   "rentals": [
@@ -128,6 +138,19 @@
       "id": "r_xe7t8mkf8",
       "status": "active",
       "paymentDayOfWeek": 4
+    },
+    {
+      "vehicleId": "v_tdrtjol85",
+      "tenantName": "Fabiano Augusto",
+      "phone": "(37) 9883-5482",
+      "startDate": "2026-12-30",
+      "endDate": "2027-03-30",
+      "weeklyRate": 1500,
+      "depositValue": 3000,
+      "semanaAdiantada": false,
+      "paymentDayOfWeek": 3,
+      "id": "r_xpy6wnxfu",
+      "status": "active"
     }
   ],
   "transactions": [
@@ -1427,6 +1450,92 @@
       "vehicleId": "v_dolphin",
       "category": "Aluguel Semanal",
       "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles"
+    },
+    {
+      "id": "t_auto_fe_fe_i02xxrm1y_p7",
+      "date": "2026-12-21",
+      "type": "despesa",
+      "value": 1060.85,
+      "category": "Financiamento",
+      "description": "Financiamento - Parc. 7/60 (Efetivada Automaticamente no Vencimento)",
+      "vehicleId": "v_wl8jpgood"
+    },
+    {
+      "date": "2026-12-22",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR",
+      "id": "t_man_ohc217iil"
+    },
+    {
+      "date": "2026-12-24",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_dolphin",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: Péricles",
+      "id": "t_man_nde3y3776"
+    },
+    {
+      "type": "despesa",
+      "value": 590,
+      "date": "2026-12-28",
+      "vehicleId": "v_tdrtjol85",
+      "category": "Despachante",
+      "description": "Despachante em BH - Transferência",
+      "status": "pending",
+      "id": "t_man_wcxywghnb"
+    },
+    {
+      "type": "despesa",
+      "value": 500,
+      "date": "2026-12-28",
+      "vehicleId": "v_tdrtjol85",
+      "category": "Seguro",
+      "description": "adesão ao seguro AGV",
+      "status": "pending",
+      "id": "t_man_li12s5oe2"
+    },
+    {
+      "type": "despesa",
+      "value": 1280,
+      "date": "2026-12-28",
+      "vehicleId": "v_tdrtjol85",
+      "category": "Despachante",
+      "description": "Despachante em Brasília",
+      "status": "pending",
+      "id": "t_man_1619fq2fk"
+    },
+    {
+      "type": "despesa",
+      "value": 1573.51,
+      "date": "2027-01-11",
+      "vehicleId": "v_tdrtjol85",
+      "category": "Financiamento",
+      "description": "",
+      "status": "pending",
+      "id": "t_man_4lk98ixoo"
+    },
+    {
+      "date": "2026-12-29",
+      "type": "receita",
+      "value": 1300,
+      "vehicleId": "v_wl8jpgood",
+      "category": "Aluguel Semanal",
+      "description": "Pagamento recorrente de Aluguel Semanal - Motorista: PAULO CÉSAR",
+      "id": "t_man_nf3u9fxu8"
+    },
+    {
+      "id": "t_start_deposit_nsxauxhon",
+      "date": "2026-12-29",
+      "type": "caucao_recebido",
+      "value": 3000,
+      "vehicleId": "v_tdrtjol85",
+      "category": "Depósito de Garantia",
+      "description": "Depósito de garantia (Caução) - Locatário: Fabiano Augusto",
+      "status": "realized"
     }
   ],
   "futureExpenses": [
@@ -1756,7 +1865,8 @@
           "id": "fei_682m853kv",
           "installmentNumber": 7,
           "dueDate": "2026-12-21",
-          "status": "pending"
+          "status": "realized",
+          "realizedTransactionId": "t_auto_fe_fe_i02xxrm1y_p7"
         },
         {
           "id": "fei_9r7heldbi",
@@ -2384,6 +2494,36 @@
           "status": "pending"
         }
       ]
+    },
+    {
+      "id": "fe_pe5ujtzft",
+      "description": "IPVA parcelado em 3x",
+      "category": "IPVA 2027 ",
+      "value": 1462.13,
+      "installmentsCount": 3,
+      "startDate": "2027-02-17",
+      "dueDay": 17,
+      "vehicleId": "v_dolphin",
+      "installments": [
+        {
+          "id": "fei_6gmof60bm",
+          "installmentNumber": 1,
+          "dueDate": "2027-02-17",
+          "status": "pending"
+        },
+        {
+          "id": "fei_v97nuc54e",
+          "installmentNumber": 2,
+          "dueDate": "2027-03-17",
+          "status": "pending"
+        },
+        {
+          "id": "fei_itrs88jsv",
+          "installmentNumber": 3,
+          "dueDate": "2027-04-17",
+          "status": "pending"
+        }
+      ]
     }
   ],
   "users": [
@@ -2424,6 +2564,14 @@
     }
   ],
   "accessLogs": [
+    {
+      "id": "log_1797985159514_0xik",
+      "userName": "Leo",
+      "userEmail": "leojoex@hotmail.com",
+      "userRole": "Administrador Pleno",
+      "timestamp": "22/12/2026, 21:19:19",
+      "deviceInfo": "iOS Mobile"
+    },
     {
       "id": "log_1797639215191_foch",
       "userName": "Leo",
@@ -4015,742 +4163,6 @@
       "userRole": "Desenvolvedor",
       "timestamp": "01/07/2026, 16:22:15",
       "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782933660459_s5g2",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "01/07/2026, 16:21:00",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782927151529_k6ip",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "01/07/2026, 14:32:31",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782871045182_1fpa",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "30/06/2026, 22:57:25",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782870767796_ed8s",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "30/06/2026, 22:52:47",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782868906953_ttzx",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "30/06/2026, 22:21:46",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782858169236_9t0a",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "30/06/2026, 19:22:49",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782842898862_7ncm",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "30/06/2026, 15:08:18",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782842273589_vjkm",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "30/06/2026, 14:57:53",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782841757415_19fm",
-      "userName": "Natasha",
-      "userEmail": "natashinhacamm@hotmail.com",
-      "userRole": "Administrador Pleno",
-      "timestamp": "30/06/2026, 14:49:17",
-      "deviceInfo": "Linux OS (Computador)"
-    },
-    {
-      "id": "log_1782839220430_2aet",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "30/06/2026, 14:07:00",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782830604204_5eu4",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "30/06/2026, 11:43:24",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782826134381_017u",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "30/06/2026, 10:28:54",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782703014863_uc2u",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "29/06/2026, 00:16:54",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782691134470_o76s",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "28/06/2026, 20:58:54",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782683020082_g0fa",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "28/06/2026, 18:43:40",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782674499261_1kg6",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "28/06/2026, 16:21:39",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782669425348_voqh",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "28/06/2026, 14:57:05",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782616644640_5ma4",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "28/06/2026, 00:17:24",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782613815277_zuy6",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "27/06/2026, 23:30:15",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782612308055_9e5t",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "27/06/2026, 23:05:08",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782571171817_s2kr",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "27/06/2026, 11:39:31",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782487391211_xvyi",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "26/06/2026, 12:23:11",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782481477201_nqqj",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "26/06/2026, 10:44:37",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782438211161_hwy3",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 22:43:31",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782438139766_0w5i",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 22:42:19",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782438124318_bxqn",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 22:42:04",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782436935131_mawh",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 22:22:15",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782421724284_ldjv",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 18:08:44",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782416693712_i5w0",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 16:44:53",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782416663392_g85u",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 16:44:23",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782416523634_ln21",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 16:42:03",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782413573577_kabv",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 15:52:53",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782400278447_yi5i",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 12:11:18",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782391230060_8u7p",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "25/06/2026, 09:40:30",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782356252467_xab0",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "24/06/2026, 23:57:32",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782332832411_eazr",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "24/06/2026, 17:27:12",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782331071114_8gpq",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "24/06/2026, 16:57:51",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782326783650_l2k2",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "24/06/2026, 15:46:23",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782318863711_5da8",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "24/06/2026, 13:34:23",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782310161728_zpck",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "24/06/2026, 11:09:21",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782307758735_qz2s",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "24/06/2026, 10:29:18",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782304189868_o2bz",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "24/06/2026, 09:29:49",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782268350306_1f80",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 23:32:30",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782264798175_unt8",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:33:18",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782264581449_44fh",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:29:41",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782264577787_4m76",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:29:37",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782264575726_c6bw",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:29:35",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782264472288_as44",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:27:52",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782264401617_3mlw",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:26:41",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782264245386_jeaz",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:24:05",
-      "deviceInfo": "Windows OS (Computador)"
-    },
-    {
-      "id": "log_1782264236568_5qqg",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:23:56",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782264161145_m3k4",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:22:41",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782264154897_x6m3",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:22:34",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782263440951_duxx",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 22:10:40",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782248957262_ie96",
-      "userName": "Natasha",
-      "userEmail": "natashinhacamm@hotmail.com",
-      "userRole": "Administrador Pleno",
-      "timestamp": "23/06/2026, 18:09:17",
-      "deviceInfo": "Linux OS (Computador)"
-    },
-    {
-      "id": "log_1782236526235_csu0",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 14:42:06",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782235580835_4kk7",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 14:26:20",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782235402089_vke6",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 14:23:22",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782231260213_c54y",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 13:14:20",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782231171987_koob",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 13:12:51",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782224517674_5omp",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 11:21:57",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782224477714_q2t1",
-      "userName": "Natasha",
-      "userEmail": "natashinhacamm@hotmail.com",
-      "userRole": "Administrador Pleno",
-      "timestamp": "23/06/2026, 11:21:17",
-      "deviceInfo": "Linux OS (Computador)"
-    },
-    {
-      "id": "log_1782224293514_ub5k",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 11:18:13",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782224289517_nwsi",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 11:18:09",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782224257195_r934",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 11:17:37",
-      "deviceInfo": "Windows OS (Computador)"
-    },
-    {
-      "id": "log_1782224247989_b8i9",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 11:17:27",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782224233838_k0p5",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 11:17:13",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782224224054_zase",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 11:17:04",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782223094003_bkl2",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 10:58:14",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782220613973_v59h",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "23/06/2026, 10:16:53",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782179385491_ciel",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 22:49:45",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782168342569_e1m1",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 19:45:42",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782167470437_oro8",
-      "userName": "Natasha",
-      "userEmail": "natashinhacamm@hotmail.com",
-      "userRole": "Administrador Pleno",
-      "timestamp": "22/06/2026, 19:31:10",
-      "deviceInfo": "Linux OS (Computador)"
-    },
-    {
-      "id": "log_1782166327855_1fvp",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 19:12:07",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782164867436_q5x2",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 18:47:47",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782163597592_wyvn",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 18:26:37",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782163077956_6yhh",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 18:17:57",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782162988752_yxgk",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 18:16:28",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782161462907_n9a5",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 17:51:02",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782159759559_bjph",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 17:22:39",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782159729939_kq4a",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 17:22:09",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782159694080_u64e",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 17:21:34",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782159572396_fhun",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 17:19:32",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782159556570_r4lw",
-      "userName": "Antônio",
-      "userEmail": "acfbhz@hotmail.com",
-      "userRole": "Administrador Pleno",
-      "timestamp": "22/06/2026, 17:19:16",
-      "deviceInfo": "Linux OS (Computador)"
-    },
-    {
-      "id": "log_1782158129584_bwi8",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 16:55:29",
-      "deviceInfo": "Apple macOS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782157885055_fpf7",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 16:51:25",
-      "deviceInfo": "Apple macOS (Computador)"
-    },
-    {
-      "id": "log_1782157699864_lb8p",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 16:48:19",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782152736019_vhu3",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 15:25:36",
-      "deviceInfo": "iOS Mobile (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782139690772_v7gw",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 11:48:10",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782139608592_clcy",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 11:46:48",
-      "deviceInfo": "Windows OS (Computador) (Sessão Ativa)"
-    },
-    {
-      "id": "log_1782133261684_x7od",
-      "userName": "Leo",
-      "userEmail": "leojoex@hotmail.com",
-      "userRole": "Desenvolvedor",
-      "timestamp": "22/06/2026, 10:01:01",
-      "deviceInfo": "Windows OS (Computador)"
-    },
-    {
-      "id": "log_1782133225566_5be0",
-      "userName": "Vilma",
-      "userEmail": "vilmacarence@hotmail.com",
-      "userRole": "Sócio",
-      "timestamp": "22/06/2026, 10:00:25",
-      "deviceInfo": "Windows OS (Computador)"
     }
   ],
   "interestedLeads": [

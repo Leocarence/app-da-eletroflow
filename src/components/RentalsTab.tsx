@@ -21,7 +21,10 @@ interface RentalsTabProps {
   vehicles: Vehicle[];
   rentals: Rental[];
   transactions: Transaction[];
-  onStartRental: (rental: Omit<Rental, 'id' | 'status'>) => void;
+  onStartRental: (
+    rental: Omit<Rental, 'id' | 'status'>,
+    options?: { depositPaidNow?: boolean; paymentDate?: string }
+  ) => void;
   onUpdateRental: (id: string, updatedFields: Partial<Rental>) => void;
   onTerminateRental: (id: string, returnDeposit: boolean, refundValue: number, terminationDate?: string) => void;
   onDeleteRental: (id: string, purgeHistory: boolean) => void;
@@ -426,8 +429,18 @@ export default function RentalsTab({
   const [rentDepositValue, setRentDepositValue] = useState(2600);
   const [rentPayDepositNow, setRentPayDepositNow] = useState(true);
   const [rentPayFirstWeekNow, setRentPayFirstWeekNow] = useState(true);
+  const [rentPaymentDate, setRentPaymentDate] = useState(getBrasiliaDateStr());
+  const [rentPaymentDateTouched, setRentPaymentDateTouched] = useState(false);
   const [rentMinimumTermDays, setRentMinimumTermDays] = useState<number>(90);
   const [rentPaymentDayOfWeek, setRentPaymentDayOfWeek] = useState<number>(1);
+
+  const handleRentalStartDateChange = (newStart: string) => {
+    setRentalStartDate(newStart);
+    if (!rentPaymentDateTouched) {
+      const todayStr = getBrasiliaDateStr();
+      setRentPaymentDate(newStart > todayStr ? todayStr : newStart);
+    }
+  };
 
   // Form states - End Rental
   const [refundDeposit, setRefundDeposit] = useState(true);
@@ -454,23 +467,37 @@ export default function RentalsTab({
     sDate.setDate(sDate.getDate() + rentMinimumTermDays);
     const endDateStr = toLocalDateStr(sDate);
 
-    onStartRental({
-      vehicleId: rentVehicleId,
-      tenantName,
-      phone: tenantPhone,
-      startDate: rentalStartDate,
-      endDate: endDateStr,
-      weeklyRate: Number(rentWeeklyRate),
-      depositValue: Number(rentDepositValue),
-      semanaAdiantada: rentPayFirstWeekNow,
-      paymentDayOfWeek: Number(rentPaymentDayOfWeek)
-    });
+    const todayStr = getBrasiliaDateStr();
+    const resolvedPaymentDate =
+      rentPaymentDate || (rentalStartDate > todayStr ? todayStr : rentalStartDate);
+
+    onStartRental(
+      {
+        vehicleId: rentVehicleId,
+        tenantName,
+        phone: tenantPhone,
+        startDate: rentalStartDate,
+        endDate: endDateStr,
+        weeklyRate: Number(rentWeeklyRate),
+        depositValue: Number(rentDepositValue),
+        semanaAdiantada: rentPayFirstWeekNow,
+        paymentDayOfWeek: Number(rentPaymentDayOfWeek)
+      },
+      {
+        depositPaidNow: rentPayDepositNow,
+        paymentDate: resolvedPaymentDate
+      }
+    );
 
     // Reset
     setRentVehicleId('');
     setTenantName('');
     setTenantPhone('');
-    setRentalStartDate(getBrasiliaDateStr());
+    const resetToday = getBrasiliaDateStr();
+    setRentalStartDate(resetToday);
+    setRentPaymentDate(resetToday);
+    setRentPaymentDateTouched(false);
+    setRentPayDepositNow(true);
     setRentalWeeks(4);
     setRentMinimumTermDays(90);
     setRentPaymentDayOfWeek(1);
@@ -548,9 +575,18 @@ export default function RentalsTab({
         const tenantLower = (r.tenantName || '').toLowerCase();
         const nameMatches = tenantLower && (descLower.includes(tenantLower) || tenantLower.includes(descLower));
 
-        // 1. If completed/terminated: transactions must strictly fall between startDate and endDate
+        const isEarlyMatchingTenantPayment = () => {
+          if (tDate >= start || !nameMatches) return false;
+          const tDateObj = new Date(tDate + 'T00:00:00');
+          const startObj = new Date(start + 'T00:00:00');
+          const diffDays = Math.ceil((startObj.getTime() - tDateObj.getTime()) / (1000 * 60 * 60 * 24));
+          return diffDays >= 0 && diffDays <= 60;
+        };
+
+        // 1. If completed/terminated: transactions fall between startDate and endDate,
+        // OR were early deposit/advance payments explicitly naming this tenant up to 60 days before startDate.
         if (isTerminated) {
-          return tDate >= start && tDate <= end;
+          return (tDate >= start && tDate <= end) || isEarlyMatchingTenantPayment();
         }
 
         // 2. If active:
@@ -600,33 +636,31 @@ export default function RentalsTab({
           return true;
         }
 
-        // 3. Early payments (e.g. security deposit or advance rent paid up to 7 days before start date)
+        // 3. Early payments (e.g. security deposit or advance rent paid up to 60 days before start date)
         // only if they explicitly match this tenant's name
-        if (tDate < start && nameMatches) {
-          const tDateObj = new Date(tDate + 'T00:00:00');
-          const startObj = new Date(start + 'T00:00:00');
-          const diffTime = startObj.getTime() - tDateObj.getTime();
-          const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-          if (diffDays <= 7) {
-            return true;
-          }
+        if (isEarlyMatchingTenantPayment()) {
+          return true;
         }
         
         return false;
       })
       .sort((a, b) => b.date.localeCompare(a.date));
 
-    // Contract received values
+    // Contract received values (effective up to today for cash reconciliation)
     const rentReceived = relativeTransactions
-      .filter(t => t.type === 'receita')
+      .filter(t => t.type === 'receita' && t.date <= todayStr)
       .reduce((sum, t) => sum + t.value, 0);
 
     const depositReceived = relativeTransactions
-      .filter(t => t.type === 'caucao_recebido')
+      .filter(t => t.type === 'caucao_recebido' && t.date <= todayStr)
+      .reduce((sum, t) => sum + t.value, 0);
+
+    const depositScheduledFuture = relativeTransactions
+      .filter(t => t.type === 'caucao_recebido' && t.date > todayStr)
       .reduce((sum, t) => sum + t.value, 0);
 
     const vehicleExpenses = relativeTransactions
-      .filter(t => t.type === 'despesa')
+      .filter(t => t.type === 'despesa' && t.date <= todayStr)
       .reduce((sum, t) => sum + t.value, 0);
 
     return {
@@ -634,12 +668,13 @@ export default function RentalsTab({
       relativeTransactions,
       rentReceived,
       depositReceived,
+      depositScheduledFuture,
       vehicleExpenses
     };
   };
 
   if (selectedRental) {
-    const { vehicle, relativeTransactions, rentReceived, depositReceived, vehicleExpenses } = getRentalData(selectedRental);
+    const { vehicle, relativeTransactions, rentReceived, depositReceived, depositScheduledFuture, vehicleExpenses } = getRentalData(selectedRental);
     
     // Calculate days remaining
     const today = new Date();
@@ -1170,7 +1205,13 @@ export default function RentalsTab({
                   <span className={`text-lg font-bold font-mono ${rentReceived - vehicleExpenses >= 0 ? 'text-indigo-600' : 'text-rose-500'}`}>
                     {formatCurrency(rentReceived - vehicleExpenses)}
                   </span>
-                  <span className="text-[10px] text-slate-400 block mt-1">Caução Retido: {formatCurrency(depositReceived)}</span>
+                  <span className="text-[10px] text-slate-400 block mt-1">
+                    {depositReceived > 0
+                      ? `Caução em Caixa: ${formatCurrency(depositReceived)}`
+                      : depositScheduledFuture > 0
+                        ? `Caução Agendado: ${formatCurrency(depositScheduledFuture)}`
+                        : `Caução em Caixa: ${formatCurrency(0)}`}
+                  </span>
                 </div>
               </div>
 
@@ -1180,18 +1221,35 @@ export default function RentalsTab({
                 <div className="space-y-2 max-h-[250px] overflow-y-auto pr-1">
                   {relativeTransactions.map((t) => {
                     const increment = t.type === 'receita' || t.type === 'caucao_recebido';
+                    const isFutureTx = t.date > getBrasiliaDateStr();
+                    const badgeClass =
+                      t.type === 'receita'
+                        ? 'bg-emerald-50 text-emerald-600'
+                        : t.type === 'despesa'
+                          ? 'bg-rose-50 text-rose-600'
+                          : t.type === 'caucao_recebido'
+                            ? 'bg-amber-50 text-amber-600'
+                            : 'bg-blue-50 text-blue-600';
+                    const badgeText =
+                      t.type === 'receita'
+                        ? 'REC'
+                        : t.type === 'despesa'
+                          ? 'DESP'
+                          : t.type === 'caucao_recebido'
+                            ? 'CAUC IN'
+                            : 'CAUC OUT';
                     return (
                       <div
                         key={t.id}
-                        className="flex items-center justify-between p-3 bg-slate-50 hover:bg-slate-100/50 rounded-xl text-xs transition-all border border-slate-100/30"
+                        className={`flex items-center justify-between p-3 rounded-xl text-xs transition-all border border-slate-100/30 ${
+                          isFutureTx ? 'bg-slate-50/60 opacity-75' : 'bg-slate-50 hover:bg-slate-100/50'
+                        }`}
                       >
                         <div className="truncate pr-3 space-y-0.5">
                           <div className="flex items-center gap-1.5">
-                            <span className="font-bold text-slate-700">{t.description}</span>
-                            <span className={`text-[9px] px-1.5 py-0.2 rounded font-bold ${
-                              t.type === 'receita' ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'
-                            }`}>
-                              {t.type === 'receita' ? 'RESC' : 'CAUC'}
+                            <span className="font-bold text-slate-700">{t.description || t.category}</span>
+                            <span className={`text-[9px] px-1.5 py-0.2 rounded font-bold ${badgeClass}`}>
+                              {isFutureTx ? `PREVISTO • ${badgeText}` : badgeText}
                             </span>
                           </div>
                           <div className="text-[10px] text-slate-400 flex items-center gap-1">
@@ -2719,7 +2777,7 @@ export default function RentalsTab({
                     type="date"
                     required
                     value={rentalStartDate}
-                    onChange={(e) => setRentalStartDate(e.target.value)}
+                    onChange={(e) => handleRentalStartDateChange(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-brand-500 font-mono"
                   />
                 </div>
@@ -2788,35 +2846,84 @@ export default function RentalsTab({
                 </span>
               </div>
 
-              {/* MANUAL ACTION DETERMINATION (Semana Adiantada) */}
-              <div className="bg-brand-50 border border-brand-100/50 rounded-xl p-4 mt-2 font-sans">
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wide mb-1.5">
-                  Determinação: Houve semana adiantada no ato?
-                </label>
-                <div className="flex gap-4">
-                  <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+              {/* FINANCIAL ENTRY DETERMINATION (Caução & Semana Adiantada) */}
+              <div className="bg-brand-50 border border-brand-100/50 rounded-xl p-4 mt-2 font-sans space-y-3">
+                <div>
+                  <label className="flex items-center gap-2 text-xs text-slate-800 font-semibold cursor-pointer">
                     <input
-                      type="radio"
-                      name="semanaAdiantada"
-                      checked={rentPayFirstWeekNow === true}
-                      onChange={() => setRentPayFirstWeekNow(true)}
-                      className="text-brand-500 focus:ring-brand-500 mt-px cursor-pointer"
+                      type="checkbox"
+                      checked={rentPayDepositNow}
+                      onChange={(e) => setRentPayDepositNow(e.target.checked)}
+                      className="rounded text-brand-500 focus:ring-brand-500 cursor-pointer"
                     />
-                    <span className="font-semibold text-slate-800">Sim, houve semana adiantada</span>
-                  </label>
-                  <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="semanaAdiantada"
-                      checked={rentPayFirstWeekNow === false}
-                      onChange={() => setRentPayFirstWeekNow(false)}
-                      className="text-brand-500 focus:ring-brand-500 mt-px cursor-pointer"
-                    />
-                    <span className="font-semibold text-slate-800">Não houve semana adiantada</span>
+                    <span>Caução já pago — lançar entrada automática no caixa ({formatCurrency(Number(rentDepositValue) || 0)})</span>
                   </label>
                 </div>
-                <p className="text-[10px] text-slate-500 mt-2 leading-normal">
-                  *Atenção: A ativação do contrato <strong>não gera lançamentos automáticos</strong> no caixa. Você deve registrar quaisquer depósitos e aluguéis recebidos manualmente através do painel de lançamentos.
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wide mb-1.5">
+                    Determinação: Houve semana adiantada no ato?
+                  </label>
+                  <div className="flex gap-4">
+                    <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="semanaAdiantada"
+                        checked={rentPayFirstWeekNow === true}
+                        onChange={() => setRentPayFirstWeekNow(true)}
+                        className="text-brand-500 focus:ring-brand-500 mt-px cursor-pointer"
+                      />
+                      <span className="font-semibold text-slate-800">Sim, houve semana adiantada</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="semanaAdiantada"
+                        checked={rentPayFirstWeekNow === false}
+                        onChange={() => setRentPayFirstWeekNow(false)}
+                        className="text-brand-500 focus:ring-brand-500 mt-px cursor-pointer"
+                      />
+                      <span className="font-semibold text-slate-800">Não houve semana adiantada</span>
+                    </label>
+                  </div>
+                </div>
+
+                {(rentPayDepositNow || rentPayFirstWeekNow) && (
+                  <div className="pt-2 border-t border-brand-100/80">
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Data de Recebimento no Caixa (Caução / Adiantamento)
+                    </label>
+                    <input
+                      type="date"
+                      value={rentPaymentDate}
+                      onChange={(e) => {
+                        setRentPaymentDate(e.target.value);
+                        setRentPaymentDateTouched(true);
+                      }}
+                      className="w-full sm:w-52 px-3 py-1.5 border border-slate-200 rounded-lg text-xs bg-white focus:outline-none focus:ring-1 focus:ring-brand-500 font-mono"
+                    />
+                  </div>
+                )}
+
+                <p className="text-[10px] text-slate-600 leading-normal">
+                  {rentPayDepositNow || rentPayFirstWeekNow ? (
+                    <>
+                      *Lançamento automático ativo: o sistema registrará{' '}
+                      <strong>
+                        {[
+                          rentPayDepositNow && Number(rentDepositValue) > 0 ? 'o caução' : null,
+                          rentPayFirstWeekNow ? 'a semana adiantada' : null
+                        ]
+                          .filter(Boolean)
+                          .join(' e ')}
+                      </strong>{' '}
+                      diretamente no caixa na data de recebimento informada. <strong>Não lance manualmente na aba Transações</strong> para evitar duplicidade.
+                    </>
+                  ) : (
+                    <>
+                      *Nenhum lançamento automático será criado agora. Quando receber o caução ou aluguel, registre normalmente na aba Transações.
+                    </>
+                  )}
                 </p>
               </div>
 

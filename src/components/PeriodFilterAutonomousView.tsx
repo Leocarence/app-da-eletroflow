@@ -552,6 +552,16 @@ export const PeriodFilterAutonomousView: React.FC<PeriodFilterAutonomousViewProp
           intermediateNet -= Number(t.value || 0);
         }
       });
+
+      // 5. Direct scheduled security deposit inflows/outflows in intermediate interval
+      (transactions || []).forEach(t => {
+        if (!t.date || t.date < tomorrowStr || t.date > dayBeforeStartStr) return;
+        if (t.type === 'caucao_recebido') {
+          intermediateNet += Number(t.value || 0);
+        } else if (t.type === 'caucao_devolvido') {
+          intermediateNet -= Number(t.value || 0);
+        }
+      });
     }
 
     return currentCashBalance + intermediateNet;

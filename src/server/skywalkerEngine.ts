@@ -531,20 +531,22 @@ export function buildExecutiveContext(data: AppDataSnapshot): string {
   const futureExpenses = (data.futureExpenses || []).filter((f) => f && !f.isDeleted);
   const leads = data.interestedLeads || [];
 
-  const globalProf = computeProfitability(data);
+  const effectiveTransactions = transactions.filter((t) => t.date && String(t.date) <= today);
+
+  const globalProf = computeProfitability(data, undefined, today);
   const monthProf = computeProfitability(
     data,
     `${currentMonth}-01`,
     `${currentMonth}-31`
   );
 
-  const caucaoRecebido = transactions
+  const caucaoRecebido = effectiveTransactions
     .filter((t) => t.type === "caucao_recebido")
     .reduce((s, t) => s + Number(t.value || 0), 0);
-  const caucaoDevolvido = transactions
+  const caucaoDevolvido = effectiveTransactions
     .filter((t) => t.type === "caucao_devolvido")
     .reduce((s, t) => s + Number(t.value || 0), 0);
-  const caucaoRetido = transactions
+  const caucaoRetido = effectiveTransactions
     .filter(
       (t) =>
         t.type === "receita" &&

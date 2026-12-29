@@ -591,13 +591,32 @@ export function FinancialsTab({
           remainingCurrentMonthNet -= Number(t.value || 0);
         }
       });
+
+      // 5. Scheduled security deposit inflows/outflows in remaining current month
+      transactions.forEach(t => {
+        if (!t.date || t.date < tomorrowStr || t.date > curMonthEndStr) return;
+        if (t.type === 'caucao_recebido') {
+          remainingCurrentMonthNet += Number(t.value || 0);
+        } else if (t.type === 'caucao_devolvido') {
+          remainingCurrentMonthNet -= Number(t.value || 0);
+        }
+      });
     }
 
     // Cash projected at the start of the first forecast month
     let runningCash = cashBalance + remainingCurrentMonthNet;
     const map = new Map<string, number>();
     next12MonthsNetProjection.forEach((m) => {
-      runningCash += m.netValue;
+      let monthDepositCashDelta = 0;
+      transactions.forEach(t => {
+        if (!t.date || t.date <= todayStr || !t.date.startsWith(m.monthKey)) return;
+        if (t.type === 'caucao_recebido') {
+          monthDepositCashDelta += Number(t.value || 0);
+        } else if (t.type === 'caucao_devolvido') {
+          monthDepositCashDelta -= Number(t.value || 0);
+        }
+      });
+      runningCash += m.netValue + monthDepositCashDelta;
       map.set(m.monthKey, runningCash);
     });
     return map;
